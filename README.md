@@ -14,9 +14,9 @@ Standard visual world models force every latent feature dimension to carry equal
 2. **Contact-Transitive Controllability-Gramian shaping.** Separates the latent space into directly motor-actuated robot coordinates `U_ctrl`, passive objects moved during physical collisions `U_ctc`, and uncontrollable background clutter `ker W_H`, while pruning holonomic ego-reflections under Lean 4.36.0 Theorem 13. Straight-through projector gradient isolation and `safetensors`-persisted `subspace_lock_steps` hold the converged coordinate frame stationary across late-stage policy decay and checkpoint resume.
 3. **Contact-Switch action-chunk control.** Masks nuisance ego pose in goal snapshots, projects visual embeddings onto `U_world = U_ctrl + U_ctc`, and predicts multi-step flank-and-push action chunks with optional online Cross-Entropy Method refinement (`use_contact_switch_mpc=True`).
 
-![LeRobot RoboWild 5-Seed Benchmark](docs/assets/lerobot_robowild_benchmarks.png)
+![LeRobot RoboWild 5-Seed Benchmark](https://raw.githubusercontent.com/TPFLegionaire/lerobot_policy_jepa_gramreg/main/docs/assets/lerobot_robowild_benchmarks.png)
 
-![LeRobot RoboWild Rollout Comparison](docs/assets/lerobot_robowild_rollout_comparison.gif)
+![LeRobot RoboWild Rollout Comparison](https://raw.githubusercontent.com/TPFLegionaire/lerobot_policy_jepa_gramreg/main/docs/assets/lerobot_robowild_rollout_comparison.gif)
 
 ## 5-seed RTX 3090 benchmark results
 
@@ -37,7 +37,7 @@ Trained on `N = 560` few-shot Clean Lab demonstration chunks and `N = 3,072` rew
 
 ### 2. Upstream `stable-pretraining` and `stable-worldmodel` suite across 5 seeds: `11, 23, 37, 53, 71`
 
-![Upstream RocketLanding and DINOv2 PushT Benchmarks](docs/assets/swm_rocket_and_contact_switch_benchmarks.png)
+![Upstream RocketLanding and DINOv2 PushT Benchmarks](https://raw.githubusercontent.com/TPFLegionaire/lerobot_policy_jepa_gramreg/main/docs/assets/swm_rocket_and_contact_switch_benchmarks.png)
 
 **Planar 6D-state (3-DoF) surrogate `RocketLanding` closed-loop descent (`lr = 3.2e-2`, `0.35 * l_pred` across all 5 methods):**
 

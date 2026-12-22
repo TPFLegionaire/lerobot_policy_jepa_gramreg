@@ -5,18 +5,19 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "lerobot_policy_jepa_gramreg"
 version = "0.1.0"
-description = "Official LeRobot policy plugin for Contact-Transitive & Controllability-Gramian JEPA world-model control (CTC-JEPA / Balanced-GramReg)."
+description = "Third-party Hugging Face LeRobot v0.7+ policy plugin for Contact-Transitive and Controllability-Gramian JEPA world-model control (CTC-JEPA, KalmanMinimalGramReg, Balanced-GramReg)."
 readme = "README.md"
-license = "MIT"
+license = { text = "MIT" }
 requires-python = ">=3.11"
 authors = [
-    {name = "Manuel Boissiere", email = "tpflegionaire@gmail.com"},
+    {name = "Manuel Boissiere"},
 ]
 keywords = ["lerobot", "jepa", "world-model", "robotics", "controllability-gramian", "huggingface"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -29,7 +30,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/TPFLegionaire/jepa-gramre"
+Homepage = "https://github.com/TPFLegionaire/lerobot_policy_jepa_gramreg"
+Repository = "https://github.com/TPFLegionaire/lerobot_policy_jepa_gramreg"
+CoreLibrary = "https://github.com/TPFLegionaire/jepa-gramre"
 Documentation = "https://zenodo.org/records/25464878"
 Demo = "https://huggingface.co/spaces/ManuelBoissiere/jepa-gramreg"
 
