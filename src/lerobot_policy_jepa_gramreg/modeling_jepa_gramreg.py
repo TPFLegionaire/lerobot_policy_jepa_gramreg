@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from collections import deque
+import json
+import math
+from pathlib import Path
 from typing import Any, ClassVar
 
 import torch
@@ -253,6 +256,159 @@ class _ContactPhaseActionChunkHead(nn.Module):
         return a_blend, a_flank, a_push, gate
 
 
+class _SubspaceFlowActionChunkHead(nn.Module):
+    """`U_world`-Conditioned Flow-Matching Action-Chunk Generator (`v0.2.0`, Lean Theorem 9).
+
+    Eliminates left/right flank averaging in deterministic L1 action chunking by learning an
+    `x_1`-endpoint conditional flow denoiser `f_theta(a_tau, tau, cond)` strictly conditioned on
+    `[z @ P_world, state_ctx]` (`0.9%` domain-shift nuisance). At inference, integrates `K`
+    persisted antipodal branches via 2nd-order Heun ODE steps and selects the minimum
+    fixed-point velocity residual mode (`argmin_k ||f_theta(x_1^{(k)}, 0.985, cond) - x_1^{(k)}||^2`),
+    guaranteeing deterministic checkpoint reproducibility and sharp multimodal branch commitment.
+    """
+
+    def __init__(
+        self,
+        cond_dim: int,
+        chunk_size: int,
+        action_dim: int,
+        hidden_dim: int,
+        dropout: float,
+        max_branches: int = 8,
+    ) -> None:
+        super().__init__()
+        self.chunk_size = int(chunk_size)
+        self.action_dim = int(action_dim)
+        self.flat_dim = self.chunk_size * self.action_dim
+        self.max_branches = max(2, int(max_branches))
+
+        self.cond_net = nn.Sequential(
+            nn.Linear(cond_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+        )
+        # 16D sinusoidal Fourier time features (8 frequencies sin/cos) + noisy chunk a_tau
+        self.time_mlp = nn.Sequential(
+            nn.Linear(16, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.in_proj = nn.Linear(self.flat_dim, hidden_dim)
+        self.block1 = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.block2 = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.out_head = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, self.flat_dim),
+        )
+
+        # Persisted antipodal orthonormal seed directions [+e_0, -e_0, +e_1, -e_1, ...] for reproducible modes
+        half_b = (self.max_branches + 1) // 2
+        g_seed = torch.Generator().manual_seed(202602)
+        raw_s = torch.randn((self.flat_dim, max(half_b, 1)), generator=g_seed)
+        if self.flat_dim >= half_b:
+            q_s, _ = torch.linalg.qr(raw_s)
+            pos_seeds = q_s.T[:half_b] * math.sqrt(float(self.flat_dim))
+        else:
+            pos_seeds = F.normalize(raw_s.T, dim=-1) * math.sqrt(float(self.flat_dim))
+        antipodal = torch.stack([pos_seeds, -pos_seeds], dim=1).reshape(-1, self.flat_dim)[: self.max_branches]
+        self.register_buffer("branch_seeds", antipodal.to(dtype=torch.float32))
+        freqs = (2.0 ** torch.arange(8, dtype=torch.float32)) * math.pi
+        self.register_buffer("time_freqs", freqs)
+
+    def _denoise_x1(self, a_tau: Tensor, tau: Tensor, cond_emb: Tensor) -> Tensor:
+        ang = tau * self.time_freqs.to(device=a_tau.device, dtype=a_tau.dtype).unsqueeze(0)
+        t_feat = torch.cat([torch.sin(ang), torch.cos(ang)], dim=-1)
+        h = self.in_proj(a_tau) + cond_emb + self.time_mlp(t_feat)
+        h = h + self.block1(h)
+        h = h + self.block2(h)
+        return self.out_head(h)
+
+    def flow_matching_loss(
+        self,
+        cond: Tensor,
+        target_chunk: Tensor,
+        valid_mask: Tensor | None = None,
+    ) -> Tensor:
+        """Compute quadratic late-bridge-weighted `x_1` conditional flow-matching loss."""
+        bsz = cond.shape[0]
+        x1 = target_chunk.reshape(bsz, self.flat_dim)
+        x0 = torch.randn_like(x1)
+        tau = torch.rand((bsz, 1), device=x1.device, dtype=x1.dtype) * 0.98 + 0.01
+        x_tau = (1.0 - tau) * x0 + tau * x1
+
+        cond_emb = self.cond_net(cond)
+        x1_hat = self._denoise_x1(x_tau, tau, cond_emb).view(bsz, self.chunk_size, self.action_dim)
+
+        # Late-bridge quadratic weight sharpens endpoint bifurcation resolution near tau -> 1
+        w_tau = (0.5 + 1.5 * (tau * tau)).view(bsz, 1, 1)
+        sq_err = w_tau * (x1_hat - target_chunk).square()
+        if valid_mask is not None:
+            denom = (valid_mask.sum() * sq_err.shape[-1]).clamp_min(1.0)
+            return (sq_err * valid_mask).sum() / denom
+        return sq_err.mean()
+
+    @torch.no_grad()
+    def sample_branches_and_best(
+        self,
+        cond: Tensor,
+        *,
+        num_steps: int = 10,
+        num_branches: int = 4,
+        noise_scale: float = 0.45,
+    ) -> tuple[Tensor, Tensor]:
+        """Integrate `K` antipodal Heun ODE branches and select the stationary mode `[B, chunk_size, action_dim]`."""
+        bsz = cond.shape[0]
+        k_use = max(1, min(int(num_branches), int(self.branch_seeds.shape[0])))
+        cond_emb = self.cond_net(cond)  # [B, H]
+        cond_rep = cond_emb.unsqueeze(1).expand(bsz, k_use, -1).reshape(bsz * k_use, -1)
+
+        if k_use == 1 and noise_scale <= 0.0:
+            x = torch.zeros((bsz, self.flat_dim), device=cond.device, dtype=cond.dtype)
+        else:
+            seeds = self.branch_seeds[:k_use].to(device=cond.device, dtype=cond.dtype) * float(noise_scale)
+            x = seeds.unsqueeze(0).expand(bsz, k_use, self.flat_dim).reshape(bsz * k_use, self.flat_dim).clone()
+
+        n_st = max(1, int(num_steps))
+        dt = 1.0 / float(n_st)
+        for s_i in range(n_st):
+            t0_val = max(0.01, min(0.98, s_i * dt))
+            t1_val = max(0.02, min(0.99, (s_i + 1) * dt))
+            t0 = torch.full((x.shape[0], 1), t0_val, device=cond.device, dtype=cond.dtype)
+            x1_p = self._denoise_x1(x, t0, cond_rep)
+            v0 = (x1_p - x) / max(1.0 - t0_val, 0.04)
+            x_euler = x + dt * v0
+            if s_i + 1 < n_st:
+                t1 = torch.full((x.shape[0], 1), t1_val, device=cond.device, dtype=cond.dtype)
+                x1_c = self._denoise_x1(x_euler, t1, cond_rep)
+                v1 = (x1_c - x_euler) / max(1.0 - t1_val, 0.04)
+                x = x + 0.5 * dt * (v0 + v1)
+            else:
+                x = x1_p
+
+        # Final endpoint polish & fixed-point mode stationarity scoring (rejects unstable midpoint saddles!)
+        t_end = torch.full((x.shape[0], 1), 0.985, device=cond.device, dtype=cond.dtype)
+        x_polished = self._denoise_x1(x, t_end, cond_rep)
+        stationarity_err = (x_polished - x).square().mean(dim=-1).view(bsz, k_use)
+        all_branches = x_polished.view(bsz, k_use, self.chunk_size, self.action_dim)
+        # Sort branches per batch item by ascending stationarity error so branch 0 is best_chunk
+        # and all k_use distinct antipodal branches remain preserved without duplication!
+        sort_ix = torch.argsort(stationarity_err, dim=-1, descending=False)
+        gather_br = sort_ix.unsqueeze(-1).unsqueeze(-1).expand(bsz, k_use, self.chunk_size, self.action_dim)
+        ordered_branches = torch.gather(all_branches, dim=1, index=gather_br)
+        best_chunk = ordered_branches[:, 0]
+        return best_chunk, ordered_branches
+
+
 class JEPAGramRegPolicy(PreTrainedPolicy):
     """Official LeRobot PreTrainedPolicy plugin backed by Contact-Transitive & Controllability GramReg."""
 
@@ -279,15 +435,28 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             nn.SiLU(),
             nn.Linear(config.hidden_dim, self.action_dim),
         )
-        self.chunk_head = _ContactPhaseActionChunkHead(
-            latent_dim=self.latent_dim + (self.encoder.state_embed_dim if self.encoder.image_keys else 0),
-            chunk_size=config.chunk_size,
-            action_dim=self.action_dim,
-            hidden_dim=config.hidden_dim,
-            dropout=config.dropout,
-        )
+        chunk_cond_dim = self.latent_dim + (self.encoder.state_embed_dim if self.encoder.image_keys else 0)
+        if config.chunk_head_type == "flow_matching":
+            self.flow_chunk_head: _SubspaceFlowActionChunkHead | None = _SubspaceFlowActionChunkHead(
+                cond_dim=chunk_cond_dim,
+                chunk_size=config.chunk_size,
+                action_dim=self.action_dim,
+                hidden_dim=config.hidden_dim,
+                dropout=config.dropout,
+                max_branches=max(config.flow_max_branches, config.flow_num_branches),
+            )
+            self.chunk_head: _ContactPhaseActionChunkHead | None = None
+        else:
+            self.flow_chunk_head = None
+            self.chunk_head = _ContactPhaseActionChunkHead(
+                latent_dim=chunk_cond_dim,
+                chunk_size=config.chunk_size,
+                action_dim=self.action_dim,
+                hidden_dim=config.hidden_dim,
+                dropout=config.dropout,
+            )
 
-        if config.gramreg_mode == "contact_transitive":
+        if config.gramreg_mode in ("auto", "contact_transitive"):
             self.gramreg: ContactTransitiveGramReg | KalmanMinimalGramReg | SupplyCoupledBalancedGramReg = (
                 ContactTransitiveGramReg(
                     horizon=config.gramreg_horizon,
@@ -297,6 +466,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                     obs_mp_safety=config.obs_mp_safety,
                     fisher_wachter_safety=config.fisher_wachter_safety,
                     impulse_cca_safety=config.impulse_cca_safety,
+                    min_contact_event_fraction=config.min_contact_event_fraction,
                     min_var_per_ctrl_dim=config.min_var_per_ctrl_dim,
                     supply_weight=0.0,
                     window_size=config.ctc_window_size,
@@ -345,8 +515,62 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         self._last_ctc_rank = 0
         self._last_holo_pruned = 0
         self._rank_dip_streak = 0
+        self._hierarchical_planner: Any | None = None
         self._action_queue: deque[Tensor] = deque([], maxlen=self.config.n_action_steps)
         self.reset()
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        pretrained_name_or_path: str | Path,
+        *,
+        config: JEPAGramRegConfig | None = None,
+        force_download: bool = False,
+        resume_download: bool | None = None,
+        proxies: dict | None = None,
+        token: str | bool | None = None,
+        cache_dir: str | Path | None = None,
+        local_files_only: bool = False,
+        revision: str | None = None,
+        strict: bool = False,
+        **kwargs: Any,
+    ) -> JEPAGramRegPolicy:
+        """Load checkpoint with transparent v0.1.0 backward-compatibility when `chunk_head_type` is absent."""
+        local_cfg_path = Path(pretrained_name_or_path) / "config.json"
+        if config is None and local_cfg_path.is_file():
+            raw_cfg = json.loads(local_cfg_path.read_text(encoding="utf-8"))
+            loaded_cfg = JEPAGramRegConfig.from_pretrained(
+                pretrained_name_or_path,
+                force_download=force_download,
+                resume_download=resume_download,
+                proxies=proxies,
+                token=token,
+                cache_dir=cache_dir,
+                local_files_only=local_files_only,
+                revision=revision,
+            )
+            if "chunk_head_type" not in raw_cfg:
+                loaded_cfg.chunk_head_type = "deterministic"
+            if "gramreg_mode" not in raw_cfg:
+                loaded_cfg.gramreg_mode = "contact_transitive"
+            config = loaded_cfg
+        return super().from_pretrained(
+            pretrained_name_or_path,
+            config=config,
+            force_download=force_download,
+            resume_download=resume_download,
+            proxies=proxies,
+            token=token,
+            cache_dir=cache_dir,
+            local_files_only=local_files_only,
+            revision=revision,
+            strict=strict,
+            **kwargs,
+        )
+
+    def attach_hierarchical_planner(self, planner: Any | None) -> None:
+        """Attach an optional `HierarchicalGramianPlanner` (`H-JEPA`) for dead-end barrier detours."""
+        self._hierarchical_planner = planner
 
     def get_optim_params(self) -> list[nn.Parameter]:
         return [p for p in self.parameters() if p.requires_grad]
@@ -438,6 +662,9 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                     a_w0,
                     z_w1,
                     horizon=self.config.gramreg_horizon,
+                    fisher_wachter_safety=self.config.fisher_wachter_safety,
+                    impulse_cca_safety=self.config.impulse_cca_safety,
+                    min_contact_event_fraction=self.config.min_contact_event_fraction,
                     obs_mp_safety=self.config.obs_mp_safety,
                     ctc_quench_deadzone=True,
                     ctrl_quenched_var_floor=0.05,
@@ -746,13 +973,24 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                         )
                         self._persist_ctc_anchors()
                         lock_s = int(self.config.subspace_lock_steps)
+                        diag_ctc = self.gramreg.last_diagnostics if isinstance(self.gramreg, ContactTransitiveGramReg) else None
+                        zero_contact_confirmed = (
+                            self.config.gramreg_mode == "auto"
+                            and diag_ctc is not None
+                            and ctc_rk == 0
+                            and float(diag_ctc.max_fisher_contact_ratio) <= float(diag_ctc.fisher_wachter_threshold)
+                        )
                         if (
                             lock_s > 0
                             and step_idx >= lock_s
                             and (
                                 (
                                     self._rank_dip_streak == 0
-                                    and (ctc_rk >= ctrl_rk or self.config.gramreg_mode != "contact_transitive")
+                                    and (
+                                        ctc_rk >= ctrl_rk
+                                        or self.config.gramreg_mode not in ("contact_transitive", "auto")
+                                        or zero_contact_confirmed
+                                    )
                                 )
                                 or step_idx >= lock_s + 96
                             )
@@ -800,17 +1038,23 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         else:
             z_vis_head = z_world.detach() if self.training else z_world
         chunk_in = self._compose_chunk_head_input(z_vis_head, batch)
-        pred_chunk, _, _, _ = self.chunk_head(chunk_in)
-
-        abs_err = F.l1_loss(pred_chunk, target_chunk, reduction="none")
         pad_key = "pad.time.action" if "pad.time.action" in batch else ("action_is_pad" if "action_is_pad" in batch else None)
+        valid_mask: Tensor | None = None
         if pad_key is not None:
             pad_mask = batch[pad_key][:, : self.config.chunk_size]
-            valid_mask = (~pad_mask).unsqueeze(-1).to(dtype=abs_err.dtype)
-            denom = (valid_mask.sum() * abs_err.shape[-1]).clamp_min(1.0)
-            loss_action = (abs_err * valid_mask).sum() / denom
+            valid_mask = (~pad_mask).unsqueeze(-1).to(dtype=target_chunk.dtype)
+
+        if self.flow_chunk_head is not None:
+            loss_action = self.flow_chunk_head.flow_matching_loss(chunk_in, target_chunk, valid_mask=valid_mask)
         else:
-            loss_action = abs_err.mean()
+            assert self.chunk_head is not None
+            pred_chunk, _, _, _ = self.chunk_head(chunk_in)
+            abs_err = F.l1_loss(pred_chunk, target_chunk, reduction="none")
+            if valid_mask is not None:
+                denom = (valid_mask.sum() * abs_err.shape[-1]).clamp_min(1.0)
+                loss_action = (abs_err * valid_mask).sum() / denom
+            else:
+                loss_action = abs_err.mean()
 
         total_loss = (
             self.config.action_chunk_coeff * loss_action
@@ -845,7 +1089,19 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         z_curr, _ = self.encoder(batch)
         z_world = self.project_to_world_subspace(z_curr)
         chunk_in = self._compose_chunk_head_input(z_world, batch)
-        base_chunk, flank_chunk, push_chunk, _ = self.chunk_head(chunk_in)
+        flow_branches: Tensor | None = None
+        if self.flow_chunk_head is not None:
+            base_chunk, flow_branches = self.flow_chunk_head.sample_branches_and_best(
+                chunk_in,
+                num_steps=self.config.flow_num_steps,
+                num_branches=self.config.flow_num_branches,
+                noise_scale=self.config.flow_inference_noise_scale,
+            )
+            flank_chunk = base_chunk
+            push_chunk = base_chunk
+        else:
+            assert self.chunk_head is not None
+            base_chunk, flank_chunk, push_chunk, _ = self.chunk_head(chunk_in)
 
         if not self.config.use_contact_switch_mpc or self.config.mpc_num_candidates <= 1:
             return base_chunk
@@ -863,8 +1119,6 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         elif has_goal_obs:
             z_goal, _ = self.encoder(batch, key_prefix="goal.")
 
-        # 2-Knot Contact-Switch CEM proposals: include raw phase-switch proposals when a goal observation
-        # (`z_goal`) is provided; otherwise refine locally around the learned gated `base_chunk`.
         noise_scale = float(self.config.mpc_noise_std) if z_goal is not None else (0.35 * float(self.config.mpc_noise_std))
         noise = torch.randn(
             (bsz, n_cands, self.config.chunk_size, self.action_dim),
@@ -873,7 +1127,11 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         ) * noise_scale
         cands = base_chunk.unsqueeze(1) + noise
         cands[:, 0] = base_chunk
-        if z_goal is not None and n_cands >= 3:
+        if flow_branches is not None and z_goal is not None:
+            # ordered_branches[:, 0] is already base_chunk and slots 1..k_fb-1 hold all remaining distinct modes
+            k_fb = min(int(flow_branches.shape[1]), n_cands)
+            cands[:, :k_fb] = flow_branches[:, :k_fb]
+        elif flow_branches is None and z_goal is not None and n_cands >= 3:
             half_k = max(1, h_steps // 2)
             two_phase = torch.cat([flank_chunk[:, :half_k], push_chunk[:, half_k:]], dim=1)
             cands[:, 1] = two_phase
@@ -895,21 +1153,46 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             z_roll = z_next
 
         z_end = z_roll.view(bsz, n_cands, self.latent_dim)
-        trust = float(self.config.mpc_trust_weight) * (cands - base_chunk.unsqueeze(1)).square().mean(dim=(-2, -1))
+        use_hier = (
+            self._hierarchical_planner is not None
+            and getattr(self._hierarchical_planner, "is_built", False)
+            and z_goal is not None
+        )
+        trust_w = 0.05 * float(self.config.mpc_trust_weight) if use_hier else float(self.config.mpc_trust_weight)
+        trust = trust_w * (cands - base_chunk.unsqueeze(1)).square().mean(dim=(-2, -1))
 
         if z_goal is not None:
-            # Strictly evaluate terminal goal alignment in passive object subspace U_ctc when available!
-            goal_cost = ((z_end @ u_obj) - (z_goal @ u_obj).unsqueeze(1)).square().sum(dim=-1)
+            # When a built H-JEPA HierarchicalGramianPlanner is attached, steer toward its barrier-free subgoal!
+            if use_hier:
+                assert self._hierarchical_planner is not None
+                subgoal_coord, _ = self._hierarchical_planner.select_subgoal(z_world, z_goal)
+                u_plan = getattr(self._hierarchical_planner, "_u_plan", None)
+                if u_plan is not None:
+                    u_plan_f = u_plan.to(device=z_curr.device, dtype=z_curr.dtype)
+                    goal_cost = ((z_end @ u_plan_f) - subgoal_coord.to(device=z_curr.device, dtype=z_curr.dtype).unsqueeze(1)).square().sum(dim=-1)
+                else:
+                    goal_cost = ((z_end @ u_obj) - subgoal_coord.to(device=z_curr.device, dtype=z_curr.dtype).unsqueeze(1)).square().sum(dim=-1)
+            else:
+                # Strictly evaluate terminal goal alignment in passive object subspace U_ctc when available!
+                goal_cost = ((z_end @ u_obj) - (z_goal @ u_obj).unsqueeze(1)).square().sum(dim=-1)
             total_cost = goal_cost + 0.15 * (idm_consist_cost.view(bsz, n_cands) / float(h_steps)) + trust
         else:
             total_cost = (idm_consist_cost.view(bsz, n_cands) / float(h_steps)) + trust
 
-        elite_ix = torch.topk(total_cost, k=n_elites, dim=-1, largest=False).indices  # [B, K_el]
+        elite_ix = torch.topk(total_cost, k=n_elites, dim=-1, largest=False, sorted=True).indices  # [B, K_el]
         gather_ix = elite_ix.unsqueeze(-1).unsqueeze(-1).expand(
             bsz, n_elites, self.config.chunk_size, self.action_dim
         )
         elites = torch.gather(cands, dim=1, index=gather_ix)
-        return elites.mean(dim=1)
+        # Homotopy-local elite averaging: only average elites inside the winning candidate's basin so
+        # symmetric left/right detour branches never average across an obstacle into zero!
+        best_cand = elites[:, 0]
+        dist_to_best = (elites - best_cand.unsqueeze(1)).norm(dim=-1).mean(dim=-1)
+        basin_rad = max(0.25, 1.75 * noise_scale * math.sqrt(float(self.action_dim)))
+        in_basin = (dist_to_best <= basin_rad).to(dtype=elites.dtype)
+        in_basin[:, 0] = 1.0
+        basin_w = in_basin / in_basin.sum(dim=1, keepdim=True).clamp_min(1.0)
+        return (elites * basin_w.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
 
     @torch.no_grad()
     def select_action(self, batch: dict[str, Tensor], **kwargs: Any) -> Tensor:

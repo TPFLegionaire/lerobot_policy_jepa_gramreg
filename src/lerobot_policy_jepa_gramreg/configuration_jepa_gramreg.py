@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 
 from lerobot.configs import NormalizationMode, PreTrainedConfig
 from lerobot.optim import AdamWConfig
 
-VALID_GRAMREG_MODES = ("contact_transitive", "kalman_minimal", "balanced")
+VALID_GRAMREG_MODES = ("auto", "contact_transitive", "kalman_minimal", "balanced")
 VALID_VISION_BACKBONES = ("spotlight_conv", "dinov2_vits14")
+VALID_CHUNK_HEAD_TYPES = ("flow_matching", "deterministic")
 
 
 @PreTrainedConfig.register_subclass("jepa_gramreg")
@@ -53,7 +55,8 @@ class JEPAGramRegConfig(PreTrainedConfig):
     dropout: float = 0.05
 
     # Controllability / Contact-Transitive GramReg world-model parameters
-    gramreg_mode: str = "contact_transitive"
+    # "auto" unifies contact_transitive manipulation with balanced zero-contact fallback.
+    gramreg_mode: str = "auto"
     gramreg_horizon: int = 4
     temper_alpha: float = 0.25
     nullspace_weight: float = 0.65
@@ -61,10 +64,18 @@ class JEPAGramRegConfig(PreTrainedConfig):
     obs_mp_safety: float = 1.30
     fisher_wachter_safety: float = 1.35
     impulse_cca_safety: float = 1.45
+    min_contact_event_fraction: float = 0.015
     min_var_per_ctrl_dim: float = 0.85
     ctc_window_size: int = 0
     gramreg_warmup_steps: int = 0
     subspace_lock_steps: int = 0
+
+    # Action-chunk generator ("flow_matching" conditioned on U_world, or "deterministic" L1)
+    chunk_head_type: str = "flow_matching"
+    flow_num_steps: int = 10
+    flow_num_branches: int = 4
+    flow_max_branches: int = 16
+    flow_inference_noise_scale: float = 0.45
 
     # Multi-term training weights
     action_chunk_coeff: float = 1.0
@@ -94,6 +105,26 @@ class JEPAGramRegConfig(PreTrainedConfig):
         if self.vision_backbone not in VALID_VISION_BACKBONES:
             raise ValueError(
                 f"vision_backbone must be one of {VALID_VISION_BACKBONES}, got {self.vision_backbone!r}."
+            )
+        if self.chunk_head_type not in VALID_CHUNK_HEAD_TYPES:
+            raise ValueError(
+                f"chunk_head_type must be one of {VALID_CHUNK_HEAD_TYPES}, got {self.chunk_head_type!r}."
+            )
+        if self.flow_num_steps < 1:
+            raise ValueError(f"flow_num_steps must be >= 1, got {self.flow_num_steps}.")
+        if self.flow_num_branches < 1:
+            raise ValueError(f"flow_num_branches must be >= 1, got {self.flow_num_branches}.")
+        if self.flow_max_branches < max(2, self.flow_num_branches):
+            raise ValueError(
+                f"flow_max_branches ({self.flow_max_branches}) must be >= max(2, flow_num_branches={self.flow_num_branches})."
+            )
+        if not (math.isfinite(self.flow_inference_noise_scale) and self.flow_inference_noise_scale >= 0.0):
+            raise ValueError(
+                f"flow_inference_noise_scale must be finite and >= 0.0, got {self.flow_inference_noise_scale!r}."
+            )
+        if not (math.isfinite(self.min_contact_event_fraction) and 0.0 <= self.min_contact_event_fraction < 1.0):
+            raise ValueError(
+                f"min_contact_event_fraction must be finite in [0.0, 1.0), got {self.min_contact_event_fraction!r}."
             )
         if self.n_obs_steps != 1:
             raise ValueError(
