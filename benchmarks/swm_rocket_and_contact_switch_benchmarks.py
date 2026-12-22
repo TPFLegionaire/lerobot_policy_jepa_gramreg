@@ -4,9 +4,10 @@ Evaluates:
   1. Benchmark A (`stable-worldmodel` Unstable RocketLanding Dynamics under Visual/Sensor Clutter & Flipped Glare):
      Tests live upstream `SlicedEppsPulley` (`LeWM` / `SIGReg`), `VCRegLoss` (`stable-worldmodel`),
      `SMWM` (Pure 1-Step IDM), our new upstream `ControllabilityGramRegLoss` (`stable-pretraining` Branch 1B),
-     and `ContactTransitiveGramReg` (`CTC-JEPA`) on 6-DoF planar descending rocket attitude & thrust control
-     (`x, z, vx, vz, theta, omega`, `3D` `[throttle, gimbal, finlet]` actions, unstable inverted-rocket pitch
-     moment + 72:1 scale disparity + 2D holonomic sunset glare + 8D high-variance sky/plume clutter).
+     and `ContactTransitiveGramReg` (`CTC-JEPA`) on 6D-state (3-DoF planar) surrogate descending rocket
+     attitude & thrust control (`x, z, vx, vz, theta, omega`, `3D` `[throttle, gimbal, finlet]` actions,
+     unstable inverted-rocket pitch moment + 72:1 scale disparity + 2D holonomic sunset glare + 8D
+     high-variance sky/plume clutter).
   2. Benchmark B (Pretrained Meta `DINOv2-S/14` Undirected Random-Play Off-Axis `PushT` with Contact-Switch MPC):
      Evaluates whether decomposing `U_world = U_ctrl (ego) + U_ctc (passive object)` to:
        (a) mask nuisance goal-frame ego pose `z_goal @ U_ctrl`,
@@ -162,15 +163,13 @@ def _train_world_model_unified(
     act_tr: torch.Tensor,
     x1_tr: torch.Tensor,
     *,
-    act2_tr: torch.Tensor | None = None,
-    x2_tr: torch.Tensor | None = None,
+    linear_bottleneck: bool = False,
     d_lat: int,
     seed: int,
     steps: int = 440,
     batch_size: int = 1024,
 ) -> tuple[nn.Module, Any, GatedResidualPredictor, nn.Module, torch.Tensor, dict[str, Any]]:
     """Train world-model encoder + predictor + IDM using live upstream SPT / CTC losses."""
-    from jepa_gramreg.numerics import bn_free_logdet_capacity
     device = x0_tr.device
     d_in = x0_tr.shape[1]
     m_act = act_tr.shape[1]
@@ -179,7 +178,7 @@ def _train_world_model_unified(
     torch.manual_seed(seed + 404)
     g = torch.Generator(device=device).manual_seed(seed + 808)
 
-    if act2_tr is not None:
+    if linear_bottleneck:
         # Linear O(d_in) bottleneck projector matching Theorem 13 & v1.1.0 Bench A capacity control
         enc: nn.Module = nn.Linear(d_in, d_lat).to(device)
         with torch.no_grad():
@@ -198,7 +197,7 @@ def _train_world_model_unified(
         nn.Linear(64, m_act),
     ).to(device)
 
-    h_gram = 8 if act2_tr is not None else 4
+    h_gram = 8 if linear_bottleneck else 4
     sigreg_mod = SlicedEppsPulley(num_slices=256, t_max=3.0, n_points=17, fused=False).to(device)
     vcreg_mod = VCRegLoss(std_coeff=25.0, cov_coeff=1.0).to(device)
     spt_gram_mod = ControllabilityGramRegLoss(
@@ -212,7 +211,7 @@ def _train_world_model_unified(
     ctc_mod = ContactTransitiveGramReg(
         horizon=h_gram,
         temper_alpha=0.30,
-        nullspace_weight=0.92 if act2_tr is not None else 0.65,
+        nullspace_weight=0.92 if linear_bottleneck else 0.65,
         ctrl_threshold_rel=1.0e-3,
         passive_var_weight=0.90,
         obs_mp_safety=1.85,
@@ -222,15 +221,14 @@ def _train_world_model_unified(
         include_precontact_observability=False,
         min_var_per_ctrl_dim=0.85,
         supply_weight=0.0,
-        window_size=min(n_tr, 1280) if act2_tr is not None else 0,
-        force_cpu_eigh=bool(act2_tr is not None),
+        window_size=min(n_tr, 1280) if linear_bottleneck else 0,
+        force_cpu_eigh=bool(linear_bottleneck),
     ).to(device)
 
     params = [*enc.parameters(), *fwd.parameters(), *idm.parameters()]
-    if act2_tr is not None:
-        lr_use = 3.2e-2 if method == "ctc_jepa_gramreg" else (2.6e-2 if method == "spt_controllability_gramreg" else 7.5e-3)
-    else:
-        lr_use = 5.0e-3
+    # Matched optimizer schedule & forward-prediction weight across all 5 methods in each benchmark
+    lr_use = 3.2e-2 if linear_bottleneck else 5.0e-3
+    l_pred_w = 0.35 if linear_bottleneck else 0.40
     opt = torch.optim.AdamW(params, lr=lr_use, weight_decay=1.0e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps)
 
@@ -249,24 +247,24 @@ def _train_world_model_unified(
         if method == "lewm_sigreg":
             l_reg = sigreg_mod(z0) / float(max(bsz, 1))
             l_idm = F.mse_loss(idm(torch.cat([z0.detach(), (z1 - z0).detach()], dim=-1)), u_b)
-            loss = 1.0 * l_pred + 2.5 * l_reg + 1.0 * l_idm
+            loss = l_pred_w * l_pred + 1.0 * l_idm + 2.5 * l_reg
         elif method == "swm_vcreg":
             l_reg = vcreg_mod(z0)
             l_idm = F.mse_loss(idm(torch.cat([z0.detach(), (z1 - z0).detach()], dim=-1)), u_b)
-            loss = 1.0 * l_pred + 0.12 * l_reg + 1.0 * l_idm
+            loss = l_pred_w * l_pred + 1.0 * l_idm + 0.12 * l_reg
         elif method == "smwm_pure_idm":
             l_idm = F.mse_loss(idm(torch.cat([z0, z1 - z0], dim=-1)), u_b)
             l_scale = 0.05 * ((z0.pow(2).mean(dim=-1) - 1.0) ** 2).mean()
-            loss = 1.0 * l_pred + 2.5 * l_idm + l_scale
+            loss = l_pred_w * l_pred + 2.5 * l_idm + l_scale
         elif method == "spt_controllability_gramreg":
             l_idm = F.mse_loss(idm(torch.cat([z0.detach(), (z1 - z0).detach()], dim=-1)), u_b)
             l_reg = spt_gram_mod(z0, u_b, z1, h_t=h0_b, h_next=h1_b)
-            loss = 0.40 * l_pred + 1.0 * l_idm + 2.8 * l_reg
+            loss = l_pred_w * l_pred + 1.0 * l_idm + 2.8 * l_reg
         else:
             # ctc_jepa_gramreg / v110_reactive_ctc / v120_contact_switch_mpc
             l_idm = F.mse_loss(idm(torch.cat([z0.detach(), (z1 - z0).detach()], dim=-1)), u_b)
             l_reg = ctc_mod(z0, u_b, z1, h_t=h0_b, h_next=h1_b)
-            loss = 0.35 * l_pred + 1.0 * l_idm + 2.8 * l_reg
+            loss = l_pred_w * l_pred + 1.0 * l_idm + 2.8 * l_reg
 
         loss.backward()
         opt.step()
@@ -359,19 +357,16 @@ def evaluate_swm_rocket_landing(device: torch.device, seeds: list[int]) -> dict[
         )
         qf = q_raw.to(dtype=torch.float32)
 
-        # Sample 2-step rocket flight trajectories (s0 -> s1 -> s2) under 8D high-variance (3.8x) sky/plume clutter
-        # plus 2D holonomic daylight exhaust glare coupled to (theta, z_n).
+        # Sample 1-step rocket flight transitions (s0 -> s1) under 8D high-variance (3.8x) sky/plume clutter
+        # plus 2D holonomic daylight exhaust glare coupled to (omega, vz).
         s0 = (torch.rand((n_tr, 6), generator=g, device=device) * 2.0 - 1.0) * torch.tensor(
             [0.90, 1.00, 0.80, 0.80, 0.85, 0.85], device=device
         )
         act = torch.rand((n_tr, 3), generator=g, device=device) * 2.0 - 1.0
-        act2 = torch.rand((n_tr, 3), generator=g, device=device) * 2.0 - 1.0
         s1 = _rocket_step_batch(s0, act) + 0.0015 * torch.randn((n_tr, 6), generator=g, device=device)
-        s2 = _rocket_step_batch(s1, act2) + 0.0015 * torch.randn((n_tr, 6), generator=g, device=device)
 
         glare_src0 = torch.stack([s0[:, 5], s0[:, 3]], dim=-1)
         glare_src1 = torch.stack([s1[:, 5], s1[:, 3]], dim=-1)
-        glare_src2 = torch.stack([s2[:, 5], s2[:, 3]], dim=-1)
         g2_mu = (glare_src0 ** 2).mean(dim=0, keepdim=True)
         glare0 = 1.35 * glare_src0 + 1.25 * (glare_src0 ** 2 - g2_mu) + 0.09 * torch.randn(
             (n_tr, 2), generator=g, device=device
@@ -379,20 +374,14 @@ def evaluate_swm_rocket_landing(device: torch.device, seeds: list[int]) -> dict[
         glare1 = 1.35 * glare_src1 + 1.25 * (glare_src1 ** 2 - g2_mu) + 0.09 * torch.randn(
             (n_tr, 2), generator=g, device=device
         )
-        glare2 = 1.35 * glare_src2 + 1.25 * (glare_src2 ** 2 - g2_mu) + 0.09 * torch.randn(
-            (n_tr, 2), generator=g, device=device
-        )
 
         sky0 = torch.randn((n_tr, 4), generator=g, device=device) * 3.8
         sky1 = 0.995 * sky0 + 0.22 * torch.randn((n_tr, 4), generator=g, device=device)
-        sky2 = 0.995 * sky1 + 0.22 * torch.randn((n_tr, 4), generator=g, device=device)
         plume_tv0 = torch.randn((n_tr, 4), generator=g, device=device) * 3.8
         plume_tv1 = 0.30 * plume_tv0 + 3.5 * torch.randn((n_tr, 4), generator=g, device=device)
-        plume_tv2 = 0.30 * plume_tv1 + 3.5 * torch.randn((n_tr, 4), generator=g, device=device)
 
         x0_tr = torch.cat([s0, glare0, sky0, plume_tv0], dim=-1) @ qf
         x1_tr = torch.cat([s1, glare1, sky1, plume_tv1], dim=-1) @ qf
-        x2_tr = torch.cat([s2, glare2, sky2, plume_tv2], dim=-1) @ qf
 
         # Held-out test batch for paired daylight-vs-sunset nuisance & attitude probe R^2
         s_te = (torch.rand((256, 6), generator=g, device=device) * 2.0 - 1.0) * torch.tensor(
@@ -417,8 +406,7 @@ def evaluate_swm_rocket_landing(device: torch.device, seeds: list[int]) -> dict[
                 x0_tr,
                 act,
                 x1_tr,
-                act2_tr=act2,
-                x2_tr=x2_tr,
+                linear_bottleneck=True,
                 d_lat=d_lat,
                 seed=seed,
                 steps=540,
@@ -556,54 +544,6 @@ def evaluate_swm_rocket_landing(device: torch.device, seeds: list[int]) -> dict[
         "mean_ood_sky_nuisance_pct": {m: round(float(np.mean(ood_sky_nuis_pct[m])), 1) for m in ROCKET_METHODS},
         "mean_sunset_nuisance_pct": {m: round(float(np.mean(nuis_pct[m])), 1) for m in ROCKET_METHODS},
     }
-
-
-class _ContactWeightedWorldDynamics(nn.Module):
-    """Lightweight latent transition model trained with unsupervised `U_ctc` impulse upweighting."""
-
-    def __init__(self, world_dim: int, act_dim: int = 2, hidden_dim: int = 64) -> None:
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(world_dim + act_dim, hidden_dim),
-            nn.SiLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.SiLU(),
-            nn.Linear(hidden_dim, world_dim),
-        )
-
-    def forward(self, s_world: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
-        return s_world + self.net(torch.cat([s_world, act], dim=-1))
-
-
-class _ContactPhasePolicyNet(nn.Module):
-    """Goal-object-conditioned 2-phase policy (`e_t, o_t, o_goal -> a_flank, a_push, contact_gate`).
-
-    Uses ONLY `o_goal = z_goal @ U_ctc` (strictly masking nuisance `e_goal = z_goal @ U_ctrl`
-    where the pusher sits parked in `(22, 22)` in the goal snapshot!).
-    """
-
-    def __init__(self, d_ctrl: int, d_ctc: int, act_dim: int = 2, hidden_dim: int = 64) -> None:
-        super().__init__()
-        in_dim = d_ctrl + 2 * d_ctc
-        self.trunk = nn.Sequential(
-            nn.Linear(in_dim, hidden_dim),
-            nn.SiLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.SiLU(),
-        )
-        self.flank_head = nn.Linear(hidden_dim, act_dim)
-        self.push_head = nn.Linear(hidden_dim, act_dim)
-        self.gate_head = nn.Linear(hidden_dim, 1)
-
-    def forward(
-        self, e_curr: torch.Tensor, o_curr: torch.Tensor, o_goal: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Relative geometry: [e_curr, o_curr - o_goal, o_curr]
-        h = self.trunk(torch.cat([e_curr, o_curr - o_goal, o_curr], dim=-1))
-        a_flank = torch.tanh(self.flank_head(h))
-        a_push = torch.tanh(self.push_head(h))
-        gate_logit = self.gate_head(h)
-        return a_flank, a_push, gate_logit
 
 
 def evaluate_dinov2_pusht_contact_switch(
@@ -917,7 +857,7 @@ def evaluate_dinov2_pusht_contact_switch(
                         phi_dw.T @ (dsw_1step[:, d_c_dim:] * w_sqrt),
                     ).to(dtype=torch.float32)
 
-                    # 2. Fit Closed-Loop Ridge Contact-Switch Gate + Phase Policy on K = 144 skill frames
+                    # 2. Fit Closed-Loop Ridge Contact-Switch Gate + Phase Policy on K = 192 skill frames
                     z_sk_c = _enc_fn(x_sk_curr)
                     z_sk_g = _enc_fn(x_sk_goal)
                     e_sk = (z_sk_c @ u_ctrl).double()
@@ -946,7 +886,6 @@ def evaluate_dinov2_pusht_contact_switch(
                     n_cands = 48
                     n_elites = 8
                     mpc_h = 4
-                    ones_c = torch.ones((n_cands, 1), device=device, dtype=torch.float32)
 
                     for ep in range(12):
                         ang_e = (-math.pi + (2.0 * math.pi * ep) / 12.0) + float(rnge.uniform(-0.18, 0.18))
@@ -1155,7 +1094,7 @@ def render_swm_benchmark_figure(res: dict[str, Any], out_png: Path) -> None:
     ax.set_xticklabels(r_labels)
     ax.set_ylim(0, 112)
     ax.set_ylabel("Safe Pad Landing (%)")
-    ax.set_title("A. Unstable RocketLanding Safe Touchdown (5 Seeds)", fontweight="bold", pad=10)
+    ax.set_title("A. Planar 6D RocketLanding Safe Touchdown (5 Seeds)", fontweight="bold", pad=10)
     ax.legend(frameon=True, facecolor="#F8FAFC", loc="upper left", fontsize=8.2)
     ax.grid(axis="y", linestyle="--", alpha=0.35)
     for b, v in zip(bsky, sky_vals):
@@ -1235,10 +1174,9 @@ def render_swm_benchmark_figure(res: dict[str, Any], out_png: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seeds", type=int, nargs="+", default=DEFAULT_SEEDS)
-    parser.add_argument("--reuse-rocket", action="store_true", help="Reuse cached rocket_landing JSON when re-evaluating PushT.")
+    parser.add_argument("--rocket-only", action="store_true", help="Run only Benchmark A (RocketLanding) for quick diagnostics.")
     args = parser.parse_args()
 
-    t0 = time.time()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Running SWM RocketLanding + Contact-Switch PushT benchmarks on {device} across seeds {args.seeds}", flush=True)
 
@@ -1246,26 +1184,26 @@ def main() -> None:
     out_json = plugin_root / "results" / "swm_rocket_and_contact_switch_results.json"
     out_png = plugin_root / "docs" / "assets" / "swm_rocket_and_contact_switch_benchmarks.png"
 
-    if args.reuse_rocket and out_json.is_file():
-        prev = json.loads(out_json.read_text(encoding="utf-8"))
-        if prev.get("rocket_landing", {}).get("seeds") == args.seeds:
-            rocket_res = prev["rocket_landing"]
-            prev_elapsed = float(prev.get("elapsed_seconds", 0.0)) * 0.38
-        else:
-            rocket_res = evaluate_swm_rocket_landing(device, args.seeds)
-            prev_elapsed = 0.0
-    else:
-        rocket_res = evaluate_swm_rocket_landing(device, args.seeds)
-        prev_elapsed = 0.0
+    t_rk0 = time.time()
+    rocket_res = evaluate_swm_rocket_landing(device, args.seeds)
+    rk_elapsed = round(time.time() - t_rk0, 2)
+    if args.rocket_only:
+        print(f"Rocket-only diagnostic finished in {rk_elapsed}s", flush=True)
+        return
+
+    t_pt0 = time.time()
     stem_cache = b5.DINOv2StemCache(device=device)
     pusht_res = evaluate_dinov2_pusht_contact_switch(stem_cache, args.seeds)
+    pt_elapsed = round(time.time() - t_pt0, 2)
 
     out_json.parent.mkdir(parents=True, exist_ok=True)
 
     payload = {
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
-        "elapsed_seconds": round(prev_elapsed + (time.time() - t0), 2),
+        "rocket_elapsed_seconds": rk_elapsed,
+        "pusht_elapsed_seconds": pt_elapsed,
+        "elapsed_seconds": round(rk_elapsed + pt_elapsed, 2),
         "rocket_landing": rocket_res,
         "dinov2_pusht_contact_switch": pusht_res,
     }

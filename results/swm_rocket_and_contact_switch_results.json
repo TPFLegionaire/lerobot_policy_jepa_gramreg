@@ -1,7 +1,9 @@
 {
-  "timestamp_utc": "2026-12-22T00:26:42Z",
+  "timestamp_utc": "2026-12-22T03:35:04Z",
   "device": "NVIDIA GeForce RTX 3090",
-  "elapsed_seconds": 705.65,
+  "rocket_elapsed_seconds": 268.6,
+  "pusht_elapsed_seconds": 447.25,
+  "elapsed_seconds": 715.85,
   "rocket_landing": {
     "seeds": [
       11,
@@ -19,80 +21,80 @@
     ],
     "spt_inferred_ranks": [
       6,
-      7,
+      6,
       7,
       6,
-      7
+      6
     ],
     "ctc_inferred_world_ranks": [
-      4,
+      6,
       5,
-      4,
+      6,
       5,
       6
     ],
     "mean_ood_sky_safe_landing_pct": {
-      "lewm_sigreg": 4.0,
-      "swm_vcreg": 2.4,
-      "smwm_pure_idm": 18.4,
-      "spt_controllability_gramreg": 98.4,
-      "ctc_jepa_gramreg": 93.2
+      "lewm_sigreg": 0.0,
+      "swm_vcreg": 0.2,
+      "smwm_pure_idm": 99.2,
+      "spt_controllability_gramreg": 94.0,
+      "ctc_jepa_gramreg": 66.4
     },
     "std_ood_sky_safe_landing_pct": {
-      "lewm_sigreg": 8.0,
-      "swm_vcreg": 4.3,
-      "smwm_pure_idm": 31.4,
-      "spt_controllability_gramreg": 3.2,
-      "ctc_jepa_gramreg": 12.1
+      "lewm_sigreg": 0.0,
+      "swm_vcreg": 0.4,
+      "smwm_pure_idm": 1.6,
+      "spt_controllability_gramreg": 7.3,
+      "ctc_jepa_gramreg": 42.4
     },
     "mean_safe_landing_pct": {
       "lewm_sigreg": 0.0,
       "swm_vcreg": 0.0,
-      "smwm_pure_idm": 0.0,
-      "spt_controllability_gramreg": 20.0,
-      "ctc_jepa_gramreg": 65.2
+      "smwm_pure_idm": 55.0,
+      "spt_controllability_gramreg": 4.8,
+      "ctc_jepa_gramreg": 40.0
     },
     "std_safe_landing_pct": {
       "lewm_sigreg": 0.0,
       "swm_vcreg": 0.0,
-      "smwm_pure_idm": 0.0,
-      "spt_controllability_gramreg": 40.0,
-      "ctc_jepa_gramreg": 32.4
+      "smwm_pure_idm": 45.4,
+      "spt_controllability_gramreg": 9.1,
+      "ctc_jepa_gramreg": 49.0
     },
     "per_seed_ood_sky_safe_landing_pct": {
       "lewm_sigreg": [
         0.0,
         0.0,
-        20.0,
+        0.0,
         0.0,
         0.0
       ],
       "swm_vcreg": [
-        0.0,
         1.0,
-        11.0,
+        0.0,
+        0.0,
         0.0,
         0.0
       ],
       "smwm_pure_idm": [
-        0.0,
-        7.0,
-        81.0,
-        4.0,
-        0.0
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        96.0
       ],
       "spt_controllability_gramreg": [
+        81.0,
         100.0,
         100.0,
-        100.0,
-        92.0,
-        100.0
+        98.0,
+        91.0
       ],
       "ctc_jepa_gramreg": [
-        99.0,
-        98.0,
-        69.0,
+        0.0,
         100.0,
+        100.0,
+        32.0,
         100.0
       ]
     },
@@ -113,67 +115,67 @@
       ],
       "smwm_pure_idm": [
         0.0,
-        0.0,
+        95.0,
+        80.0,
+        100.0,
+        0.0
+      ],
+      "spt_controllability_gramreg": [
+        23.0,
+        1.0,
         0.0,
         0.0,
         0.0
       ],
-      "spt_controllability_gramreg": [
+      "ctc_jepa_gramreg": [
         0.0,
         0.0,
-        0.0,
+        100.0,
         0.0,
         100.0
-      ],
-      "ctc_jepa_gramreg": [
-        100.0,
-        88.0,
-        29.0,
-        86.0,
-        23.0
       ]
     },
     "mean_fatal_crash_pct": {
-      "lewm_sigreg": 100.0,
+      "lewm_sigreg": 99.8,
       "swm_vcreg": 100.0,
-      "smwm_pure_idm": 95.4,
-      "spt_controllability_gramreg": 53.2,
-      "ctc_jepa_gramreg": 20.6
+      "smwm_pure_idm": 13.2,
+      "spt_controllability_gramreg": 62.0,
+      "ctc_jepa_gramreg": 44.2
     },
     "mean_ood_sky_attitude_r2": {
-      "lewm_sigreg": 0.639,
-      "swm_vcreg": 0.617,
-      "smwm_pure_idm": 0.827,
-      "spt_controllability_gramreg": 0.986,
-      "ctc_jepa_gramreg": 0.453
+      "lewm_sigreg": 0.506,
+      "swm_vcreg": 0.642,
+      "smwm_pure_idm": 0.993,
+      "spt_controllability_gramreg": 0.975,
+      "ctc_jepa_gramreg": 0.649
     },
     "mean_unstable_attitude_r2": {
-      "lewm_sigreg": 0.021,
+      "lewm_sigreg": 0.292,
       "swm_vcreg": 0.0,
-      "smwm_pure_idm": 0.0,
-      "spt_controllability_gramreg": 0.686,
-      "ctc_jepa_gramreg": 0.408
+      "smwm_pure_idm": 0.733,
+      "spt_controllability_gramreg": 0.797,
+      "ctc_jepa_gramreg": 0.203
     },
     "mean_position_velocity_r2": {
-      "lewm_sigreg": 0.046,
-      "swm_vcreg": 0.036,
-      "smwm_pure_idm": 0.0,
-      "spt_controllability_gramreg": 0.677,
-      "ctc_jepa_gramreg": 0.609
+      "lewm_sigreg": 0.265,
+      "swm_vcreg": 0.068,
+      "smwm_pure_idm": 0.059,
+      "spt_controllability_gramreg": 0.715,
+      "ctc_jepa_gramreg": 0.617
     },
     "mean_ood_sky_nuisance_pct": {
-      "lewm_sigreg": 95.7,
-      "swm_vcreg": 96.8,
-      "smwm_pure_idm": 89.7,
-      "spt_controllability_gramreg": 2.1,
-      "ctc_jepa_gramreg": 2.8
+      "lewm_sigreg": 68.4,
+      "swm_vcreg": 67.7,
+      "smwm_pure_idm": 14.8,
+      "spt_controllability_gramreg": 1.7,
+      "ctc_jepa_gramreg": 3.6
     },
     "mean_sunset_nuisance_pct": {
-      "lewm_sigreg": 100.0,
-      "swm_vcreg": 100.0,
-      "smwm_pure_idm": 100.0,
-      "spt_controllability_gramreg": 19.2,
-      "ctc_jepa_gramreg": 4.6
+      "lewm_sigreg": 84.3,
+      "swm_vcreg": 95.6,
+      "smwm_pure_idm": 47.5,
+      "spt_controllability_gramreg": 13.4,
+      "ctc_jepa_gramreg": 5.2
     }
   },
   "dinov2_pusht_contact_switch": {
@@ -192,74 +194,74 @@
       "v120_contact_switch_mpc"
     ],
     "mean_goal_iou_pct": {
-      "lewm_sigreg": 22.1,
-      "swm_vcreg": 17.7,
-      "smwm_pure_idm": 22.5,
-      "v110_reactive_ctc": 28.0,
-      "v120_contact_switch_mpc": 26.3
+      "lewm_sigreg": 19.9,
+      "swm_vcreg": 22.3,
+      "smwm_pure_idm": 21.6,
+      "v110_reactive_ctc": 31.6,
+      "v120_contact_switch_mpc": 24.7
     },
     "std_goal_iou_pct": {
-      "lewm_sigreg": 2.3,
-      "swm_vcreg": 3.3,
-      "smwm_pure_idm": 4.6,
-      "v110_reactive_ctc": 4.4,
-      "v120_contact_switch_mpc": 4.0
+      "lewm_sigreg": 3.0,
+      "swm_vcreg": 1.9,
+      "smwm_pure_idm": 4.1,
+      "v110_reactive_ctc": 3.2,
+      "v120_contact_switch_mpc": 4.1
     },
     "per_seed_goal_iou_pct": {
       "lewm_sigreg": [
-        23.1,
-        26.3,
-        20.7,
-        20.2,
-        20.3
+        15.5,
+        22.2,
+        23.0,
+        21.7,
+        17.2
       ],
       "swm_vcreg": [
-        16.0,
-        22.9,
-        19.0,
-        17.7,
-        12.8
+        21.9,
+        25.1,
+        23.3,
+        21.8,
+        19.3
       ],
       "smwm_pure_idm": [
-        26.5,
-        26.6,
-        14.8,
-        19.8,
-        24.7
+        21.1,
+        25.1,
+        27.0,
+        19.1,
+        15.6
       ],
       "v110_reactive_ctc": [
-        19.6,
-        32.2,
-        28.3,
-        31.1,
-        28.8
+        26.7,
+        32.1,
+        29.5,
+        35.2,
+        34.4
       ],
       "v120_contact_switch_mpc": [
-        23.0,
-        29.5,
-        21.1,
-        32.0,
-        25.7
+        20.2,
+        28.8,
+        20.5,
+        29.8,
+        24.0
       ]
     },
     "mean_terminal_distance_px": {
-      "lewm_sigreg": 21.03,
-      "swm_vcreg": 24.59,
-      "smwm_pure_idm": 21.23,
-      "v110_reactive_ctc": 17.72,
-      "v120_contact_switch_mpc": 18.6
+      "lewm_sigreg": 24.42,
+      "swm_vcreg": 20.48,
+      "smwm_pure_idm": 21.39,
+      "v110_reactive_ctc": 15.9,
+      "v120_contact_switch_mpc": 19.82
     },
     "mean_resting_block_r2": {
-      "lewm_sigreg": 0.044,
+      "lewm_sigreg": 0.0,
       "swm_vcreg": 0.0,
-      "smwm_pure_idm": 0.175,
+      "smwm_pure_idm": 0.137,
       "v110_reactive_ctc": 0.767,
       "v120_contact_switch_mpc": 0.767
     },
     "mean_shifted_room_nuisance_pct": {
-      "lewm_sigreg": 93.4,
-      "swm_vcreg": 92.0,
-      "smwm_pure_idm": 70.1,
+      "lewm_sigreg": 94.6,
+      "swm_vcreg": 90.2,
+      "smwm_pure_idm": 79.4,
       "v110_reactive_ctc": 42.4,
       "v120_contact_switch_mpc": 42.4
     }

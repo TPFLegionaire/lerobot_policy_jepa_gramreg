@@ -6,13 +6,13 @@ Once installed in your Python environment, `LeRobot` discovers `jepa_gramreg` au
 
 ## Plain-English overview
 
-Standard visual world models force every latent feature dimension to carry equal variance. When a robot camera sees moving backgrounds, shifting room lights, or a specular reflection of the robot's own arm, equal-variance objectives such as `SIGReg` and `VCReg` spend most of their capacity encoding background clutter and lock onto the bright reflection instead of the arm. When the room lamp moves to the opposite wall, those policies lose track of the robot and object.
+Standard visual world models force every latent feature dimension to carry equal variance. When a robot camera sees moving backgrounds, shifting room lights, or a specular reflection of the robot's own arm, equal-variance objectives such as `SIGReg` and `VCReg` spend most of their capacity encoding background clutter and lock onto bright reflections instead of physical state. When the room lamp moves to the opposite wall, those policies lose track of the robot and object.
 
 `lerobot_policy_jepa_gramreg` prevents both failure modes:
 
-1. **Spatially local `SpatialSoftmax` spotlight encoding.** Extracts localized `32x32` keypoint coordinates without global-image `GroupNorm` cross-talk or `LayerNorm` radial scale erasure on low-dimensional target state vectors.
-2. **Contact-Transitive Controllability-Gramian shaping.** Separates the latent space into directly motor-actuated robot coordinates `U_ctrl`, passive objects moved during physical collisions `U_ctc`, and uncontrollable background clutter `ker W_H`, while pruning holonomic ego-reflections under Lean 4.36.0 Theorem 13. Straight-through projector gradient isolation and `subspace_lock_steps` hold the converged coordinate frame stationary during late-stage policy decay.
-3. **Contact-Switch action-chunk control.** Masks nuisance ego pose in goal snapshots, projects visual embeddings onto `U_world = U_ctrl + U_ctc`, and predicts multi-step flank-and-push action chunks with optional online Cross-Entropy Method refinement.
+1. **Spatially local `SpatialSoftmax` spotlight encoding.** Extracts localized `32x32` keypoint coordinates without global-image `GroupNorm` cross-talk or `LayerNorm` radial scale erasure on low-dimensional target state vectors. When `vision_backbone="dinov2_vits14"` is selected, `JEPAGramRegConfig` automatically switches `VISUAL` input normalization to `IDENTITY` so `DINOv2ControlAdapter` receives `[0, 1]` RGB images and applies ImageNet standardization once.
+2. **Contact-Transitive Controllability-Gramian shaping.** Separates the latent space into directly motor-actuated robot coordinates `U_ctrl`, passive objects moved during physical collisions `U_ctc`, and uncontrollable background clutter `ker W_H`, while pruning holonomic ego-reflections under Lean 4.36.0 Theorem 13. Straight-through projector gradient isolation and `safetensors`-persisted `subspace_lock_steps` hold the converged coordinate frame stationary across late-stage policy decay and checkpoint resume.
+3. **Contact-Switch action-chunk control.** Masks nuisance ego pose in goal snapshots, projects visual embeddings onto `U_world = U_ctrl + U_ctc`, and predicts multi-step flank-and-push action chunks with optional online Cross-Entropy Method refinement (`use_contact_switch_mpc=True`).
 
 ![LeRobot RoboWild 5-Seed Benchmark](docs/assets/lerobot_robowild_benchmarks.png)
 
@@ -20,42 +20,51 @@ Standard visual world models force every latent feature dimension to carry equal
 
 ## 5-seed RTX 3090 benchmark results
 
+All evaluations run across 5 seeds (`11, 23, 37, 53, 71`) on an NVIDIA GeForce RTX 3090 under strictly matched optimizer schedules, orthogonal linear projector initialization, and forward-prediction loss weights across every compared method.
+
 ### 1. Hugging Face LeRobot `RoboWild` perturbation suite across 5 seeds: `11, 23, 37, 53, 71`
 
-Trained on `N = 560` few-shot Clean Lab demonstration chunks and `N = 3,072` reward-free undirected random-play frames, then evaluated zero-shot across 48 closed-loop episodes per regime under simultaneous illumination shift, out-of-distribution moving clutter, 180-degree inverted overhead-lamp reflection, and camera mount jitter:
+Trained on `N = 560` few-shot Clean Lab demonstration chunks and `N = 3,072` reward-free undirected random-play transitions (mixed batches of `512` play rows tagged with `is_play=True` and masked from action-chunk L1 loss via `pad.time.action=True`, plus `128` demonstration rows). All three spotlight policies share an identical frozen 3-layer `32x32` `Conv2d` + `SpatialSoftmax` stem pretrained on single-frame opponent-color and luminance-contrast salience, while `LeWM` warm-starts from the same `Conv2d` weights and trains `avg_enc` end-to-end. All four policies use `use_contact_switch_mpc=False` (pure reactive action-chunk execution at identical inference cost) and are evaluated zero-shot across 48 closed-loop 54-step episodes per regime under simultaneous illumination shift, out-of-distribution moving clutter, 180-degree inverted overhead-lamp flare, and camera mount jitter:
 
-| Policy | Discovered rank | Clean Lab success | Lighting + clutter success | Full RoboWild success | Latent nuisance |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `LeWM` with `AvgPool + SIGReg` | N/A | `0.0%` | `0.0%` | `0.0% +/- 0.0%` | `100.0%` |
-| `SWM` with `Spotlight + VCReg` | N/A | `32.1%` | `22.5%` | `21.3% +/- 9.9%` | `55.5%` |
-| `SMWM` with `Spotlight + Pure IDM` | N/A | `31.7%` | `24.2%` | `23.8% +/- 10.1%` | `45.8%` |
-| **`JEPAGramRegPolicy` plugin** | **`2+2=4` on `5/5` seeds** | `30.4%` | **`32.5%`** | **`28.8% +/- 11.7%`** | **`1.0%`** |
+| Policy | Discovered rank | Clean Lab success | Lighting + clutter success | Full RoboWild success | Terminal puck error | Latent nuisance |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `LeWM` with `AvgPool + SIGReg` | N/A | `0.0%` | `0.0%` | `0.0% +/- 0.0%` | `0.286` | `100.0%` |
+| `SWM` with `Spotlight + VCReg` | N/A | `27.5%` | `17.5%` | `22.1% +/- 7.6%` | `0.319` | `68.8%` |
+| `SMWM` with `Spotlight + Pure IDM` | N/A | `26.3%` | `21.3%` | `24.6% +/- 10.3%` | `0.322` | `41.2%` |
+| `JEPAGramRegPolicy` plugin | **`2+2=4` on `5/5` seeds** | **`35.8%`** | **`37.1%`** | **`32.1% +/- 16.0%`** | **`0.234`** | **`0.9%`** |
 
-`JEPAGramRegPolicy` retains `94.7%` of its Clean Lab completion rate under all four simultaneous `RoboWild` domain shifts while cutting latent domain-shift nuisance by `46x` to `100x`.
+`JEPAGramRegPolicy` ranks first across every metric, retaining `89.7%` of its Clean Lab completion rate under all four simultaneous `RoboWild` domain shifts (per-seed Full `RoboWild` completion: `[37.5%, 41.7%, 31.2%, 2.1%, 47.9%]`) while cutting latent domain-shift nuisance by `46x` to `111x`.
 
 ### 2. Upstream `stable-pretraining` and `stable-worldmodel` suite across 5 seeds: `11, 23, 37, 53, 71`
 
 ![Upstream RocketLanding and DINOv2 PushT Benchmarks](docs/assets/swm_rocket_and_contact_switch_benchmarks.png)
 
-**Unstable 6-DoF `RocketLanding` closed-loop LQR touchdown:**
+**Planar 6D-state (3-DoF) surrogate `RocketLanding` closed-loop descent (`lr = 3.2e-2`, `0.35 * l_pred` across all 5 methods):**
 
-| World-model loss | OOD sky safe touchdown | Sunset + flipped glare touchdown | Fatal crash rate | Unstable pitch `R^2` | Sunset nuisance |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `LeWM` `SlicedEppsPulley` (`SIGReg`) | `4.0% +/- 8.0%` | `0.0% +/- 0.0%` | `100.0%` | `0.021` | `100.0%` |
-| `SWM` `VCRegLoss` | `2.4% +/- 4.3%` | `0.0% +/- 0.0%` | `100.0%` | `0.000` | `100.0%` |
-| `SMWM` pure 1-step IDM | `18.4% +/- 31.4%` | `0.0% +/- 0.0%` | `95.4%` | `0.000` | `100.0%` |
-| **`ControllabilityGramRegLoss` (`stable-pretraining` PR)** | **`98.4% +/- 3.2%`** | `20.0% +/- 40.0%` | `53.2%` | **`0.686`** | `19.2%` |
-| **`ContactTransitiveGramReg` (`CTC-JEPA`)** | `93.2% +/- 12.1%` | **`65.2% +/- 32.4%`** | **`20.6%`** | `0.408` | **`4.6%`** |
+| World-model loss | OOD sky safe touchdown | Sunset + flipped glare touchdown | Fatal crash rate | Unstable pitch `R^2` | Position and velocity `R^2` | OOD sky nuisance | Sunset nuisance |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `LeWM` `SlicedEppsPulley` (`SIGReg`) | `0.0% +/- 0.0%` | `0.0% +/- 0.0%` | `99.8%` | `0.292` | `0.265` | `68.4%` | `84.3%` |
+| `SWM` `VCRegLoss` | `0.2% +/- 0.4%` | `0.0% +/- 0.0%` | `100.0%` | `0.000` | `0.068` | `67.7%` | `95.6%` |
+| `SMWM` pure 1-step IDM | **`99.2% +/- 1.6%`** | **`55.0% +/- 45.4%`** | **`13.2%`** | `0.733` | `0.059` | `14.8%` | `47.5%` |
+| `ControllabilityGramRegLoss` (`stable-pretraining` PR) | `94.0% +/- 7.3%` | `4.8% +/- 9.1%` | `62.0%` | **`0.797`** | **`0.715`** | **`1.7%`** | `13.4%` |
+| `ContactTransitiveGramReg` (`CTC-JEPA`) | `66.4% +/- 42.4%` | `40.0% +/- 49.0%` | `44.2%` | `0.203` | `0.617` | `3.6%` | **`5.2%`** |
 
-**`DINOv2-S/14` random-play 360-degree `PushT` under 180-degree flipped room lamp:**
+Key regime takeaway for choosing `gramreg_mode`:
+- Equal-variance regularizers (`SIGReg`, `VCReg`) fail (`0.0%` to `0.2%` touchdown) because `72:1` sky and plume clutter monopolizes the `16 -> 8` linear bottleneck.
+- Pure 1-step `SMWM` recovers fast 1-step angular and vertical rates (`99.2%` OOD-sky touchdown), yet collapses multi-step integrated position and altitude (`Position and velocity R^2 = 0.059` vs **`0.715`** for `ControllabilityGramRegLoss`).
+- For contact-free unstable flight (`spt_inferred_ranks = [6, 6, 7, 6, 6]`), use `gramreg_mode="balanced"` / `ControllabilityGramRegLoss` (`94.0%` OOD-sky touchdown, `#1` pitch `R^2 = 0.797`, `#1` position/velocity `R^2 = 0.715`, `#1` OOD-sky nuisance `1.7%`). On contact-free flight, `ContactTransitiveGramReg` (`ctc_inferred_world_ranks = [6, 5, 6, 5, 6]`) achieves the lowest sunset glare nuisance (`5.2%`) with bimodal seed variance (`[0%, 0%, 100%, 0%, 100%]`) because there are no physical collisions in free flight.
+
+**`DINOv2-S/14` random-play 360-degree `PushT` under 180-degree flipped room lamp (`lr = 5.0e-3`, `0.40 * l_pred` across all 5 methods):**
 
 | Method | Closed-loop goal IoU | Terminal block error | Resting T-block `R^2` | Shifted-room nuisance |
 | :--- | :---: | :---: | :---: | :---: |
-| `LeWM` (`SIGReg`) | `22.1% +/- 2.3%` | `21.03 px` | `0.044` | `93.4%` |
-| `SWM` (`VCReg`) | `17.7% +/- 3.3%` | `24.59 px` | `0.000` | `92.0%` |
-| `SMWM` (Pure IDM) | `22.5% +/- 4.6%` | `21.23 px` | `0.175` | `70.1%` |
-| **`CTC-JEPA` (`v1.1` reactive)** | **`28.0% +/- 4.4%`** | **`17.72 px`** | **`0.767`** | **`42.4%`** |
-| **`CTC-JEPA` (`Contact-Switch MPC`)** | **`26.3% +/- 4.0%`** | **`18.60 px`** | **`0.767`** | **`42.4%`** |
+| `LeWM` (`SIGReg`) | `19.9% +/- 3.0%` | `24.42 px` | `0.000` | `94.6%` |
+| `SWM` (`VCReg`) | `22.3% +/- 1.9%` | `20.48 px` | `0.000` | `90.2%` |
+| `SMWM` (Pure IDM) | `21.6% +/- 4.1%` | `21.39 px` | `0.137` | `79.4%` |
+| `CTC-JEPA` (`v1.1` reactive) | **`31.6% +/- 3.2%`** | **`15.90 px`** | **`0.767`** | **`42.4%`** |
+| `CTC-JEPA` (`Contact-Switch MPC`) | `24.7% +/- 4.1%` | `19.82 px` | `0.767` | `42.4%` |
+
+Note: `CTC-JEPA (v1.1 reactive)` and `CTC-JEPA (Contact-Switch MPC)` evaluate on the same cached `ContactTransitiveGramReg` representation per seed, tying at `0.767` resting T-block `R^2` and `42.4%` shifted-room nuisance while ranking first and second in closed-loop 360-degree goal IoU.
 
 ## Installation
 
@@ -70,9 +79,11 @@ pip install -e ./jepa-gramreg
 pip install -e ./lerobot_policy_jepa_gramreg
 ```
 
+Note on reproducing the benchmark scripts: `benchmarks/lerobot_robowild_benchmarks.py` and `benchmarks/swm_rocket_and_contact_switch_benchmarks.py` expect a sibling workspace checkout containing `jepa-gramreg`, `upstream/stable-pretraining` (Branch 1B), and `upstream/lerobot`. The core `lerobot_policy_jepa_gramreg` package itself only requires `torch`, `jepa-gramreg>=1.1.0`, and `lerobot>=0.7.0`.
+
 ## Command-line usage with LeRobot
 
-Train on any `LeRobotDataset` such as `lerobot/pusht_image`, `lerobot/aloha_sim_insertion_human_image`, or `RoboWild` benchmarks:
+Train on any `LeRobotDataset` such as `lerobot/pusht_image`, `lerobot/aloha_sim_insertion_human_image`, or `RoboWild` benchmarks. Note that standard `LeRobot` `pad.time.action` / `action_is_pad` masks mark end-of-episode tail padding frames and are automatically excluded from `GramReg` transitions; when mixing unlabeled exploratory play episodes with expert demonstrations, pass a boolean `batch["is_play"]` mask to route exploratory rows to `GramReg`:
 
 ```bash
 lerobot-train \

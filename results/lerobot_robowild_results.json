@@ -1,7 +1,7 @@
 {
-  "timestamp_utc": "2026-12-22T02:51:13Z",
+  "timestamp_utc": "2026-12-22T03:47:29Z",
   "device": "NVIDIA GeForce RTX 3090",
-  "elapsed_seconds": 658.96,
+  "elapsed_seconds": 730.55,
   "robowild": {
     "seeds": [
       11,
@@ -25,27 +25,27 @@
     ],
     "mean_clean_lab_success_pct": {
       "lewm_avgpool_sigreg": 0.0,
-      "swm_spotlight_vcreg": 32.1,
-      "smwm_spotlight_idm": 31.7,
-      "jepa_gramreg_plugin": 30.4
+      "swm_spotlight_vcreg": 27.5,
+      "smwm_spotlight_idm": 26.3,
+      "jepa_gramreg_plugin": 35.8
     },
     "mean_lighting_clutter_success_pct": {
       "lewm_avgpool_sigreg": 0.0,
-      "swm_spotlight_vcreg": 22.5,
-      "smwm_spotlight_idm": 24.2,
-      "jepa_gramreg_plugin": 32.5
+      "swm_spotlight_vcreg": 17.5,
+      "smwm_spotlight_idm": 21.3,
+      "jepa_gramreg_plugin": 37.1
     },
     "mean_full_robowild_success_pct": {
       "lewm_avgpool_sigreg": 0.0,
-      "swm_spotlight_vcreg": 21.3,
-      "smwm_spotlight_idm": 23.8,
-      "jepa_gramreg_plugin": 28.8
+      "swm_spotlight_vcreg": 22.1,
+      "smwm_spotlight_idm": 24.6,
+      "jepa_gramreg_plugin": 32.1
     },
     "std_full_robowild_success_pct": {
       "lewm_avgpool_sigreg": 0.0,
-      "swm_spotlight_vcreg": 9.9,
-      "smwm_spotlight_idm": 10.1,
-      "jepa_gramreg_plugin": 11.7
+      "swm_spotlight_vcreg": 7.6,
+      "smwm_spotlight_idm": 10.3,
+      "jepa_gramreg_plugin": 16.0
     },
     "per_seed_full_robowild_success_pct": {
       "lewm_avgpool_sigreg": [
@@ -56,38 +56,38 @@
         0.0
       ],
       "swm_spotlight_vcreg": [
-        29.2,
-        16.7,
+        14.6,
+        14.6,
         31.2,
-        25.0,
-        4.2
-      ],
-      "smwm_spotlight_idm": [
-        25.0,
-        4.2,
-        31.2,
-        27.1,
+        18.8,
         31.2
       ],
-      "jepa_gramreg_plugin": [
-        33.3,
+      "smwm_spotlight_idm": [
         35.4,
-        43.8,
-        20.8,
-        10.4
+        10.4,
+        37.5,
+        18.8,
+        20.8
+      ],
+      "jepa_gramreg_plugin": [
+        37.5,
+        41.7,
+        31.2,
+        2.1,
+        47.9
       ]
     },
     "mean_full_robowild_puck_error": {
       "lewm_avgpool_sigreg": 0.286,
-      "swm_spotlight_vcreg": 0.253,
-      "smwm_spotlight_idm": 0.291,
-      "jepa_gramreg_plugin": 0.258
+      "swm_spotlight_vcreg": 0.319,
+      "smwm_spotlight_idm": 0.322,
+      "jepa_gramreg_plugin": 0.234
     },
     "mean_robowild_latent_nuisance_pct": {
       "lewm_avgpool_sigreg": 100.0,
-      "swm_spotlight_vcreg": 55.5,
-      "smwm_spotlight_idm": 45.8,
-      "jepa_gramreg_plugin": 1.0
+      "swm_spotlight_vcreg": 68.8,
+      "smwm_spotlight_idm": 41.2,
+      "jepa_gramreg_plugin": 0.9
     }
   }
 }

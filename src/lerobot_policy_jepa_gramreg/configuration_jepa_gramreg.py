@@ -38,6 +38,10 @@ class JEPAGramRegConfig(PreTrainedConfig):
     )
 
     # Visual encoder & latent space
+    # Note: when vision_backbone == "dinov2_vits14", __post_init__ sets VISUAL normalization
+    # to IDENTITY if left at the default MEAN_STD, because DINOv2ControlAdapter internally
+    # applies exact ImageNet RGB standardization to [0, 1] tensors.
+    auto_identity_visual_norm_for_dinov2: bool = True
     vision_backbone: str = "spotlight_conv"
     pretrained_dinov2: bool = True
     freeze_vision_backbone: bool = True
@@ -103,6 +107,13 @@ class JEPAGramRegConfig(PreTrainedConfig):
             )
         if self.latent_dim < 4:
             raise ValueError(f"latent_dim must be >= 4, got {self.latent_dim}.")
+        if (
+            self.vision_backbone == "dinov2_vits14"
+            and self.auto_identity_visual_norm_for_dinov2
+            and self.normalization_mapping.get("VISUAL") == NormalizationMode.MEAN_STD
+        ):
+            self.normalization_mapping = dict(self.normalization_mapping)
+            self.normalization_mapping["VISUAL"] = NormalizationMode.IDENTITY
 
     def get_optimizer_preset(self) -> AdamWConfig:
         return AdamWConfig(

@@ -190,9 +190,9 @@ def step_tabletop_physics(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Advance planar Newton-3rd-law contact-push tabletop physics by 1 step (`[-1, 1]^2` workspace).
 
-    Gripper moves via `g' = clamp(g + 0.20 * a, -0.94, 0.94)`. When gripper contacts puck
-    (`||g' - p|| < 0.20`), inelastic collision transfers `0.58 * penetration` momentum to the
-    puck and exerts equal-and-opposite `0.42 * penetration` reaction recoil on the gripper!
+    Gripper moves via `g' = clamp(g + 0.19 * a, -0.94, 0.94)`. When gripper contacts puck
+    (`||g' - p|| < 0.20`), inelastic collision transfers `0.72 * penetration` displacement to the
+    puck and separates the gripper at `contact_rad + 0.95 * penetration` along the contact normal.
     """
     a_cl = torch.clamp(action, -1.0, 1.0)
     g_next = torch.clamp(grip_xy + 0.19 * a_cl, -0.94, 0.94)
@@ -338,13 +338,13 @@ class _BaselineChunkPolicy(nn.Module):
 
         if self.mode == "lewm_avgpool_sigreg":
             l_reg = self.sigreg(z0) / float(max(1, z0.shape[0]))
-            loss = 2.2 * l_act + 0.35 * l_pred + 0.50 * l_idm + 1.50 * l_reg
+            loss = self.cfg.action_chunk_coeff * l_act + 0.35 * l_pred + 0.50 * l_idm + 1.50 * l_reg
         elif self.mode == "swm_spotlight_vcreg":
             l_reg = self.vcreg(z0)
-            loss = 2.2 * l_act + 0.35 * l_pred + 0.50 * l_idm + 0.08 * l_reg
+            loss = self.cfg.action_chunk_coeff * l_act + 0.35 * l_pred + 0.50 * l_idm + 0.08 * l_reg
         else:
             l_scale = 0.05 * ((z0.pow(2).mean(dim=-1) - 1.0) ** 2).mean()
-            loss = 2.2 * l_act + 0.35 * l_pred + 1.25 * l_idm + l_scale
+            loss = self.cfg.action_chunk_coeff * l_act + 0.35 * l_pred + 1.25 * l_idm + l_scale
         return loss, {}
 
     @torch.no_grad()
@@ -362,12 +362,12 @@ def pretrain_shared_visual_stem(
     device: torch.device,
     seed: int,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    """2-second self-supervised unlabeled multi-lighting visual stem pretraining (mini-DINOv2 patch tokenizer).
+    """2-second single-frame color-salience visual stem pretraining (shared patch tokenizer).
 
-    Trains the 3-layer GroupNorm Conv2d stem + 8-channel SpatialSoftmax token filter purely on unlabeled
-    single frames (zero actions, zero transitions, zero dock targets, fixed top-left lamp) via opponent-color
-    and background-contrast salience centroids in permuted channel order so all 4 benchmarked policies share
-    an identical frozen visual feature stem.
+    Trains the 3-layer local `32x32` Conv2d stem (no global GroupNorm) + 8-channel SpatialSoftmax token
+    filter purely on single frames (zero actions, zero transitions, zero dock targets, fixed top-left lamp)
+    via opponent-color and luminance-contrast salience heatmaps in permuted channel order so the Spotlight
+    policies share an identical frozen visual stem while LeWM warm-starts its trainable AvgPool stem.
     """
     from jepa_gramreg.integrations import SpatialSoftmaxPool2d
     from lerobot_policy_jepa_gramreg.modeling_jepa_gramreg import _SpotlightConvTokenBackbone
@@ -564,6 +564,9 @@ def run_robowild_benchmark(device: torch.device, seeds: list[int]) -> dict[str, 
                 with torch.no_grad():
                     nn.init.orthogonal_(policy.encoder.projector.weight)
                     nn.init.zeros_(policy.encoder.projector.bias)
+                proj_params = list(policy.encoder.projector.parameters())
+                proj_ids = {id(p_i) for p_i in proj_params}
+                rest_params = [p_t for p_t in policy.parameters() if p_t.requires_grad and id(p_t) not in proj_ids]
             else:
                 policy = _BaselineChunkPolicy(cfg, mode=m).to(device)
                 if policy.spot_enc is not None:
@@ -572,6 +575,10 @@ def run_robowild_benchmark(device: torch.device, seeds: list[int]) -> dict[str, 
                     policy.spot_enc.token_filter.load_state_dict(filt_sd)
                     for p_f in [*policy.spot_enc.conv_backbone.parameters(), *policy.spot_enc.token_filter.parameters()]:
                         p_f.requires_grad_(False)
+                    with torch.no_grad():
+                        nn.init.orthogonal_(policy.spot_enc.projector.weight)
+                        nn.init.zeros_(policy.spot_enc.projector.bias)
+                    proj_params = list(policy.spot_enc.projector.parameters())
                 elif policy.avg_enc is not None:
                     avg_sd = policy.avg_enc.state_dict()
                     for k_s, v_s in stem_sd.items():
@@ -579,36 +586,43 @@ def run_robowild_benchmark(device: torch.device, seeds: list[int]) -> dict[str, 
                         if sub_k in avg_sd and avg_sd[sub_k].shape == v_s.shape:
                             avg_sd[sub_k] = v_s.clone()
                     policy.avg_enc.load_state_dict(avg_sd)
+                    # Keep avg_enc trainable end-to-end so LeWM adapts its global-pooling conv filters fairly
                     for p_f in policy.avg_enc.parameters():
-                        p_f.requires_grad_(False)
+                        p_f.requires_grad_(True)
+                    with torch.no_grad():
+                        nn.init.orthogonal_(policy.proj[0].weight)
+                        nn.init.zeros_(policy.proj[0].bias)
+                        nn.init.orthogonal_(policy.proj[3].weight)
+                        nn.init.zeros_(policy.proj[3].bias)
+                    proj_params = list(policy.proj.parameters())
+                else:
+                    proj_params = []
+                proj_ids = {id(p_i) for p_i in proj_params}
+                rest_params = [p_t for p_t in policy.parameters() if p_t.requires_grad and id(p_t) not in proj_ids]
 
-            if m == "jepa_gramreg_plugin":
-                opt = torch.optim.AdamW(
-                    [
-                        {"params": list(policy.encoder.projector.parameters()), "lr": 2.8e-2},
-                        {
-                            "params": [
-                                p_t
-                                for n_t, p_t in policy.named_parameters()
-                                if p_t.requires_grad and not n_t.startswith("encoder.projector.")
-                            ],
-                            "lr": 3.8e-3,
-                        },
-                    ],
-                    weight_decay=1.5e-3,
-                )
-            else:
-                trainable_params = [p_t for p_t in policy.parameters() if p_t.requires_grad]
-                opt = torch.optim.AdamW(trainable_params, lr=3.8e-3, weight_decay=1.5e-3)
+            # Matched 2-group AdamW schedule across ALL 4 policies (projector lr=2.8e-2, trunk/head lr=3.8e-3)
+            opt = torch.optim.AdamW(
+                [
+                    {"params": proj_params, "lr": 2.8e-2},
+                    {"params": rest_params, "lr": 3.8e-3},
+                ],
+                weight_decay=1.5e-3,
+            )
             sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=1100)
             policy.train()
 
-            # Pre-cache frozen visual backbone tokens? No, keep live policy(batch) call on [512 play + 224 demo]
-            # for 100% genuine end-to-end JEPAGramRegPolicy.forward(batch) training!
+            # Live end-to-end policy(batch) training on [512 random-play + 128 demonstration] frames per step
             bsz_play = 512
             bsz_demo = 128
             n_play_batches = n_play // bsz_play
             play_epoch_perm = torch.randperm(n_play, generator=g, device=device)
+            is_play_mixed = torch.cat(
+                [
+                    torch.ones((bsz_play,), dtype=torch.bool, device=device),
+                    torch.zeros((bsz_demo,), dtype=torch.bool, device=device),
+                ],
+                dim=0,
+            )
             pad_mixed = torch.cat(
                 [
                     torch.ones((bsz_play, 6), dtype=torch.bool, device=device),
@@ -623,14 +637,16 @@ def run_robowild_benchmark(device: torch.device, seeds: list[int]) -> dict[str, 
                 ix_p = play_epoch_perm[b_slot * bsz_play : (b_slot + 1) * bsz_play]
                 ix_d = torch.randint(0, n_demo, (bsz_demo,), generator=g, device=device)
                 opt.zero_grad()
-                # Identical mixed play (96 undirected world-model transitions, action chunk masked via pad.time.action)
-                # + demonstration (96 on-manifold expert flank-and-push action chunks) batch across ALL 4 methods!
+                # Identical mixed batch across ALL 4 policies:
+                # - 512 undirected random-play transitions (`is_play=True`, action chunk L1 masked via `pad.time.action`)
+                # - 128 expert demonstration action chunks (`is_play=False`, `pad.time.action=False`)
                 batch = {
                     "observation.images.top": torch.cat([img0_play[ix_p], img0_demo[ix_d]], dim=0),
                     "observation.state": torch.cat([dock0[ix_p], demo_dock[ix_d]], dim=0),
                     "next.observation.images.top": torch.cat([img1_play[ix_p], img1_demo[ix_d]], dim=0),
                     "next.observation.state": torch.cat([dock0[ix_p], demo_dock[ix_d]], dim=0),
                     "action": torch.cat([play_chunks[ix_p], exp_chunks[ix_d]], dim=0),
+                    "is_play": is_play_mixed,
                     "pad.time.action": pad_mixed,
                 }
                 loss, info = policy(batch)
@@ -658,7 +674,7 @@ def run_robowild_benchmark(device: torch.device, seeds: list[int]) -> dict[str, 
                 tot_v = float(z_cl.var(dim=0, unbiased=False).mean().clamp_min(1e-8).item())
                 nuis_pct[m].append(min(100.0, round(50.0 * diff_v / tot_v, 1)))
 
-            # Evaluate closed-loop 36-step manipulation across 48 episodes in 3 regimes!
+            # Evaluate closed-loop 54-step manipulation across 48 episodes in 3 regimes!
             for reg_name, out_list in [
                 ("clean_lab", clean_succ[m]),
                 ("lighting_clutter", light_succ[m]),
@@ -774,8 +790,9 @@ def render_robowild_figure(res: dict[str, Any], out_png: Path) -> None:
     ax.set_title("A. Zero-Shot RoboWild Generalization", fontweight="bold", fontsize=10.5, pad=8)
     ax.legend(frameon=True, facecolor="#F8FAFC", fontsize=8.0, loc="upper left")
     ax.grid(axis="y", linestyle="--", alpha=0.35)
-    for b, v in zip(b3, w_vals):
-        ax.text(b.get_x() + b.get_width() * 0.62, v + 2.0, f"{v:.1f}%", ha="center", va="bottom", fontsize=7.8, fontweight="bold", color="#047857")
+    for b, v, lv in zip(b3, w_vals, l_vals):
+        y_lbl = max(v + 2.0, lv + 1.2 if v > 0 and lv > v else v + 2.0)
+        ax.text(b.get_x() + b.get_width() * 0.65, y_lbl, f"{v:.1f}%", ha="center", va="bottom", fontsize=7.8, fontweight="bold", color="#047857")
 
     # Panel 2: Full RoboWild 5-Seed Success with Error Bars
     ax = axes[1]

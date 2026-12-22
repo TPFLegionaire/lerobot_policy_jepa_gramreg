@@ -6,6 +6,7 @@ from collections import deque
 from typing import Any, ClassVar
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from lerobot.policies.pretrained import PreTrainedPolicy
@@ -117,16 +118,13 @@ class _SpotlightMultimodalEncoder(nn.Module):
 
         if state_in_dim > 0:
             self.state_in_dim = state_in_dim
-            self.state_embed_dim = min(64, max(16, state_in_dim * 4))
-            mlp_out = self.state_embed_dim - state_in_dim
-            self.state_mlp: nn.Module | None = (
-                nn.Sequential(
-                    nn.Linear(state_in_dim, self.state_embed_dim),
-                    nn.SiLU(),
-                    nn.Linear(self.state_embed_dim, mlp_out),
-                )
-                if mlp_out > 0
-                else None
+            base_target = min(64, max(16, state_in_dim * 4))
+            mlp_out = base_target - state_in_dim if base_target > state_in_dim else 16
+            self.state_embed_dim = state_in_dim + mlp_out
+            self.state_mlp: nn.Module | None = nn.Sequential(
+                nn.Linear(state_in_dim, self.state_embed_dim),
+                nn.SiLU(),
+                nn.Linear(self.state_embed_dim, mlp_out),
             )
             if not self.image_keys:
                 pre_dim += self.state_embed_dim
@@ -146,12 +144,12 @@ class _SpotlightMultimodalEncoder(nn.Module):
         else:
             img = img.to(dtype=torch.float32)
         if self.dinov2 is not None:
-            # Map normalized inputs gently into [0, 1] if unnormalized or standardized
-            x01 = torch.sigmoid(img) if float(img.detach().amin().item()) < -0.25 else torch.clamp(img, 0.0, 1.0)
+            # DINOv2ControlAdapter expects [0, 1] float RGB and applies ImageNet mean/std internally
+            x01 = torch.clamp(img, 0.0, 1.0)
             toks = self.dinov2.extract_tokens(x01)
             return self.dinov2.adapter.encode_pre_projector(toks)
         assert self.conv_backbone is not None and self.token_filter is not None and self.spatial_pool is not None
-        toks = self.conv_backbone(img)  # [B, 576, tok_dim]
+        toks = self.conv_backbone(img)  # [B, 1024, tok_dim]
         kp_maps = self.token_filter(toks)
         pooled, attn = self.spatial_pool.forward_with_attention(kp_maps, grid_hw=self.conv_backbone.grid_hw)
         if self.value_filter is not None:
@@ -324,19 +322,29 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 supply_weight=0.25,
             )
 
-        # Persisted safetensors buffers storing the Procrustes-aligned subspaces U_ctrl and U_world = [U_ctrl, U_ctc]
+        # Persisted safetensors buffers storing the Procrustes-aligned subspaces, anchor orientations, and projector lock
         self.register_buffer("ctrl_basis_full", torch.eye(self.latent_dim, dtype=torch.float32))
         self.register_buffer("active_ctrl_dim", torch.tensor(self.latent_dim, dtype=torch.long))
         self.register_buffer("world_basis_full", torch.eye(self.latent_dim, dtype=torch.float32))
         self.register_buffer("active_world_dim", torch.tensor(self.latent_dim, dtype=torch.long))
         self.register_buffer("basis_initialized", torch.tensor(False, dtype=torch.bool))
         self.register_buffer("train_step_count", torch.tensor(0, dtype=torch.long))
+        self.register_buffer("proj_locked", torch.tensor(False, dtype=torch.bool))
+        self.register_buffer("locked_proj_weight", torch.zeros_like(self.encoder.projector.weight))
+        self.register_buffer("locked_proj_bias", torch.zeros_like(self.encoder.projector.bias))
+        anchor_dim = (
+            len(self.encoder.image_keys) * 2 * int(self.config.spatial_channels)
+            if self.encoder.image_keys
+            else min(self.encoder.pre_dim, max(32, self.latent_dim * 2))
+        )
+        self.register_buffer("prev_uc_anchor", torch.zeros((anchor_dim, self.latent_dim), dtype=torch.float64))
+        self.register_buffer("prev_uc_cols", torch.tensor(0, dtype=torch.long))
+        self.register_buffer("prev_up_anchor", torch.zeros((anchor_dim, self.latent_dim), dtype=torch.float64))
+        self.register_buffer("prev_up_cols", torch.tensor(0, dtype=torch.long))
 
         self._last_ctc_rank = 0
         self._last_holo_pruned = 0
         self._rank_dip_streak = 0
-        self._locked_proj_weight: Tensor | None = None
-        self._locked_proj_bias: Tensor | None = None
         self._action_queue: deque[Tensor] = deque([], maxlen=self.config.n_action_steps)
         self.reset()
 
@@ -396,15 +404,18 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 if bool(self.basis_initialized.item()):
                     prev_c = int(self.active_ctrl_dim.item())
                     prev_w = int(self.active_world_dim.item())
-                    if prev_c == d_c and prev_w > d_w and (prev_w - d_w) == 1:
+                    prev_p = max(0, prev_w - prev_c)
+                    cur_p = max(0, d_w - d_c)
+                    if 0 < (prev_p - cur_p) <= 2:
                         self._rank_dip_streak += 1
                         if self._rank_dip_streak < 3:
-                            # Guard against 1-2 step window flicker amputating a discovered passive axis
-                            d_w = prev_w
+                            # Guard against 1-2 step window flicker amputating discovered passive axes
+                            d_w = min(self.latent_dim, d_c + prev_p)
                         else:
-                            # Persistent rank reduction (e.g. post-warmup convergence 5 -> 4): accept d_w & trim anchor
+                            # Persistent rank reduction (e.g. post-warmup convergence 5 -> 4): accept cur_p & trim anchor
                             if self.gramreg._prev_up_src is not None:
-                                self.gramreg._prev_up_src = self.gramreg._prev_up_src[:, : max(0, d_w - d_c)]
+                                self.gramreg._prev_up_src = self.gramreg._prev_up_src[:, :cur_p]
+                            self.prev_up_cols.fill_(min(cur_p, int(self.prev_up_cols.item())))
                             self._rank_dip_streak = 0
                     else:
                         self._rank_dip_streak = 0
@@ -545,8 +556,70 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         lim = min(h0.shape[1], max(32, self.latent_dim * 2))
         return h0[:, :lim], h1[:, :lim]
 
+    @staticmethod
+    def _is_ddp_active() -> bool:
+        return dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+
+    @torch.no_grad()
+    def _sync_ddp_subspace_buffers(self) -> None:
+        """Broadcast rank-0 subspace and lock buffers across DDP replicas so world bases never diverge."""
+        if not self._is_ddp_active():
+            return
+        for buf in (
+            self.ctrl_basis_full,
+            self.active_ctrl_dim,
+            self.world_basis_full,
+            self.active_world_dim,
+            self.basis_initialized,
+            self.proj_locked,
+            self.locked_proj_weight,
+            self.locked_proj_bias,
+            self.prev_uc_anchor,
+            self.prev_uc_cols,
+            self.prev_up_anchor,
+            self.prev_up_cols,
+        ):
+            dist.broadcast(buf, src=0)
+        d_c = int(self.active_ctrl_dim.item())
+        d_w = int(self.active_world_dim.item())
+        self._last_ctc_rank = max(0, d_w - d_c)
+
+    def _restore_persisted_ctc_anchors(self, feat_dim: int, device: torch.device) -> None:
+        """Hydrate ContactTransitiveGramReg anchor bases from persisted safetensors buffers after checkpoint load."""
+        if not isinstance(self.gramreg, ContactTransitiveGramReg):
+            return
+        if self.prev_uc_anchor.shape[0] != feat_dim:
+            return
+        c_cols = int(self.prev_uc_cols.item())
+        p_cols = int(self.prev_up_cols.item())
+        if self.gramreg._prev_uc_src is None and c_cols > 0:
+            self.gramreg._prev_uc_src = self.prev_uc_anchor[:, :c_cols].to(device=device, dtype=torch.float64).clone()
+        if self.gramreg._prev_up_src is None and p_cols > 0:
+            self.gramreg._prev_up_src = self.prev_up_anchor[:, :p_cols].to(device=device, dtype=torch.float64).clone()
+
+    def _persist_ctc_anchors(self) -> None:
+        """Save ContactTransitiveGramReg Procrustes anchor bases into registered safetensors buffers."""
+        if not isinstance(self.gramreg, ContactTransitiveGramReg):
+            return
+        uc_s = self.gramreg._prev_uc_src
+        up_s = self.gramreg._prev_up_src
+        if uc_s is not None and uc_s.shape[0] == self.prev_uc_anchor.shape[0]:
+            kc = min(int(uc_s.shape[1]), self.latent_dim)
+            self.prev_uc_anchor.zero_()
+            self.prev_uc_anchor[:, :kc].copy_(uc_s[:, :kc].detach().to(device=self.prev_uc_anchor.device, dtype=torch.float64))
+            self.prev_uc_cols.fill_(kc)
+        if up_s is not None and up_s.shape[0] == self.prev_up_anchor.shape[0]:
+            kp = min(int(up_s.shape[1]), self.latent_dim)
+            self.prev_up_anchor.zero_()
+            self.prev_up_anchor[:, :kp].copy_(up_s[:, :kp].detach().to(device=self.prev_up_anchor.device, dtype=torch.float64))
+            self.prev_up_cols.fill_(kp)
+
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict[str, Any]]:
         """Compute combined Contact-Switch Action-Chunk L1 + JEPA World-Model + GramReg training loss."""
+        step_idx = int(self.train_step_count.item())
+        if self.training:
+            self.train_step_count.add_(1)
+
         z_curr, h_curr = self.encoder(batch)
         raw_act = batch[ACTION].to(dtype=torch.float32)
         if raw_act.ndim == 2:
@@ -565,10 +638,6 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         )
 
         if has_real_next:
-            step_idx = int(self.train_step_count.item())
-            if self.training:
-                self.train_step_count.add_(1)
-
             # Route world-model / IDM gradients into upstream visual tokens while isolating the linear
             # projector W_proj strictly to GramReg once active (preventing IDM from re-injecting shadows).
             z_proj0_det = self.encoder.projector(h_tr0.detach())
@@ -585,9 +654,11 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             loss_idm = F.mse_loss(a_idm, a_tr0)
 
             if z_tr0.shape[0] >= 12 and step_idx >= int(self.config.gramreg_warmup_steps):
-                if self._locked_proj_weight is not None and self._locked_proj_bias is not None:
-                    z_lock0 = F.linear(h_tr0.detach(), self._locked_proj_weight, self._locked_proj_bias)
-                    z_lock1 = F.linear(h_tr1.detach(), self._locked_proj_weight, self._locked_proj_bias)
+                if bool(self.proj_locked.item()):
+                    w_l = self.locked_proj_weight.to(device=z_proj0_det.device, dtype=z_proj0_det.dtype)
+                    b_l = self.locked_proj_bias.to(device=z_proj0_det.device, dtype=z_proj0_det.dtype)
+                    z_lock0 = F.linear(h_tr0.detach(), w_l, b_l)
+                    z_lock1 = F.linear(h_tr1.detach(), w_l, b_l)
                     loss_gram = 0.5 * (F.mse_loss(z_proj0_det, z_lock0) + F.mse_loss(z_proj1_det, z_lock1))
                     ctrl_rk = int(self.active_ctrl_dim.item())
                     ctc_rk = self._last_ctc_rank
@@ -596,22 +667,50 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 else:
                     hk0, hk1 = self._gramreg_pre_features(h_tr0, h_tr1)
                     hk0_d, hk1_d = hk0.detach(), hk1.detach()
+                    self._restore_persisted_ctc_anchors(int(hk0_d.shape[1]), hk0_d.device)
                     z_proj0, z_proj1 = z_proj0_det, z_proj1_det
                     z_g0, a_g0, z_g1, h_g0, h_g1 = z_proj0, a_tr0, z_proj1, hk0_d, hk1_d
-                    # If batch mixes exploratory play rows (`pad.time.action` all True) with closed-loop demos,
-                    # run causal subspace inference on the non-collinear play subset when >= 16 play rows exist.
-                    p_key = "pad.time.action" if "pad.time.action" in batch else ("action_is_pad" if "action_is_pad" in batch else None)
-                    if p_key is not None and batch[p_key].shape[0] == z_tr0.shape[0]:
-                        play_m = batch[p_key][:, : self.config.chunk_size].all(dim=-1)
+                    # 1. Explicit play mask (`is_play`) isolates exploratory play rows when mixed with demos.
+                    # 2. Otherwise, if `pad.time.action` / `action_is_pad` marks LeRobot end-of-episode tail
+                    #    padding frames, EXCLUDE step-0 padded rows so zero-action tail padding never corrupts GramReg!
+                    if "is_play" in batch and batch["is_play"].shape[0] == z_tr0.shape[0]:
+                        play_m = batch["is_play"].reshape(-1).to(dtype=torch.bool)
                         if int(play_m.sum().item()) >= 16:
                             z_g0, a_g0, z_g1 = z_proj0[play_m], a_tr0[play_m], z_proj1[play_m]
                             h_g0, h_g1 = hk0_d[play_m], hk1_d[play_m]
+                    else:
+                        p_key = (
+                            "pad.time.action"
+                            if "pad.time.action" in batch
+                            else ("action_is_pad" if "action_is_pad" in batch else None)
+                        )
+                        if p_key is not None and batch[p_key].shape[0] == z_tr0.shape[0]:
+                            pad_t = batch[p_key]
+                            step0_padded = pad_t[:, 0].to(dtype=torch.bool) if pad_t.ndim >= 2 else pad_t.to(dtype=torch.bool)
+                            valid_tr = ~step0_padded
+                            if int(valid_tr.sum().item()) >= 12:
+                                z_g0, a_g0, z_g1 = z_proj0[valid_tr], a_tr0[valid_tr], z_proj1[valid_tr]
+                                h_g0, h_g1 = hk0_d[valid_tr], hk1_d[valid_tr]
 
                     if isinstance(self.gramreg, ContactTransitiveGramReg):
+                        if self._is_ddp_active() and self.gramreg.window_size > 0:
+                            with torch.no_grad():
+                                ws = dist.get_world_size()
+                                g_h0 = [torch.zeros_like(h_g0) for _ in range(ws)]
+                                g_a0 = [torch.zeros_like(a_g0) for _ in range(ws)]
+                                g_h1 = [torch.zeros_like(h_g1) for _ in range(ws)]
+                                dist.all_gather(g_h0, h_g0.detach().contiguous())
+                                dist.all_gather(g_a0, a_g0.detach().contiguous())
+                                dist.all_gather(g_h1, h_g1.detach().contiguous())
+                                self.gramreg._update_and_get_window(
+                                    torch.cat(g_h0, dim=0),
+                                    torch.cat(g_a0, dim=0),
+                                    torch.cat(g_h1, dim=0),
+                                )
                         saved_uc = self.gramreg._prev_uc_src
                         saved_up = self.gramreg._prev_up_src
                         loss_gram = self.gramreg(z_g0, a_g0, z_g1, h_t=h_g0, h_next=h_g1)
-                        # Preserve canonical Procrustes sign memory across transient single-window passive-rank dips
+                        # Preserve canonical Procrustes sign memory across transient 1-2 step passive-rank dips
                         cur_uc = self.gramreg._prev_uc_src
                         cur_up = self.gramreg._prev_up_src
                         if (
@@ -621,7 +720,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                             and cur_up is not None
                             and cur_uc is not None
                             and cur_up.shape[0] == saved_up.shape[0]
-                            and cur_up.shape[1] < saved_up.shape[1]
+                            and 0 < (saved_up.shape[1] - cur_up.shape[1]) <= 2
                         ):
                             with torch.no_grad():
                                 k_cur = int(cur_up.shape[1])
@@ -645,6 +744,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                         ctrl_rk, ctc_rk, world_rk, holo_rk = self._refresh_subspace_buffers(
                             z_g0.detach(), a_g0.detach(), z_g1.detach()
                         )
+                        self._persist_ctc_anchors()
                         lock_s = int(self.config.subspace_lock_steps)
                         if (
                             lock_s > 0
@@ -657,8 +757,13 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                                 or step_idx >= lock_s + 96
                             )
                         ):
-                            self._locked_proj_weight = self.encoder.projector.weight.detach().clone()
-                            self._locked_proj_bias = self.encoder.projector.bias.detach().clone()
+                            self.locked_proj_weight.copy_(self.encoder.projector.weight.detach())
+                            self.locked_proj_bias.copy_(self.encoder.projector.bias.detach())
+                            self.proj_locked.fill_(True)
+                        self._sync_ddp_subspace_buffers()
+                        ctrl_rk = int(self.active_ctrl_dim.item())
+                        world_rk = int(self.active_world_dim.item())
+                        ctc_rk = self._last_ctc_rank
                     else:
                         ctrl_rk = int(self.active_ctrl_dim.item())
                         ctc_rk = self._last_ctc_rank
@@ -728,7 +833,15 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
     @torch.no_grad()
     def predict_action_chunk(self, batch: dict[str, Tensor], **kwargs: Any) -> Tensor:
         """Predict `[B, chunk_size, action_dim]` via Contact-Switch Action-Chunk Head + Subspace MPC."""
+        was_training = self.training
         self.eval()
+        try:
+            return self._predict_action_chunk_eval(batch)
+        finally:
+            if was_training:
+                self.train(True)
+
+    def _predict_action_chunk_eval(self, batch: dict[str, Tensor]) -> Tensor:
         z_curr, _ = self.encoder(batch)
         z_world = self.project_to_world_subspace(z_curr)
         chunk_in = self._compose_chunk_head_input(z_world, batch)

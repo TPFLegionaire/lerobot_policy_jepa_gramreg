@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from lerobot.configs import NormalizationMode
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.policies.factory import (
@@ -257,6 +258,7 @@ def test_dinov2_backbone_mode_has_zero_unused_trainable_parameters():
         ctc_window_size=0,
         device="cpu",
     )
+    assert cfg.normalization_mapping["VISUAL"] == NormalizationMode.IDENTITY
     policy = JEPAGramRegPolicy(cfg)
     policy.train()
     batch = {
@@ -301,16 +303,19 @@ def test_state_context_preserves_2d_radial_scale_without_layernorm_erasure():
 
 
 def test_sticky_procrustes_anchor_preserves_passive_axis_orientation_on_rank_dip():
-    """A transient single-window passive-rank dip (2 -> 1) must not erase column 2 of _prev_up_src or amputate active_world_dim."""
+    """A transient 1-2 step passive-rank dip must hold passive axes, while a 3-step persistent dip trims cleanly."""
     torch.manual_seed(42)
-    in_ft, out_ft = _sample_features(action_dim=2, img_hw=48)
+    in_ft = {
+        "observation.state": PolicyFeature(type=FeatureType.STATE, shape=(8,)),
+    }
+    out_ft = {
+        "action": PolicyFeature(type=FeatureType.ACTION, shape=(2,)),
+    }
     cfg = JEPAGramRegConfig(
         input_features=in_ft,
         output_features=out_ft,
         latent_dim=8,
         hidden_dim=48,
-        spatial_channels=4,
-        attended_value_dim=0,
         gramreg_mode="contact_transitive",
         ctc_window_size=0,
         device="cpu",
@@ -318,31 +323,49 @@ def test_sticky_procrustes_anchor_preserves_passive_axis_orientation_on_rank_dip
     policy = JEPAGramRegPolicy(cfg)
     policy.train()
 
-    # Seed a 2D ego + 2D passive orthonormal pre-projector anchor in 8D keypoint space
-    eye8 = torch.eye(8, dtype=torch.float64)
-    policy.gramreg._prev_uc_src = eye8[:, :2].clone()
-    policy.gramreg._prev_up_src = eye8[:, 2:4].clone()
+    # State-only pre-projector feature width (`projector.in_features`)
+    feat_dim = int(policy.encoder.projector.in_features)
+    eye_f = torch.eye(feat_dim, dtype=torch.float64)
+    policy.gramreg._prev_uc_src = eye_f[:, :2].clone()
+    policy.gramreg._prev_up_src = eye_f[:, 2:4].clone()
     policy.active_ctrl_dim.fill_(2)
     policy.active_world_dim.fill_(4)
     policy.basis_initialized.fill_(True)
 
-    # Batch with zero passive contact impulses -> single-batch CTC rank dips below 2, but sticky memory keeps width 2
-    bsz = 20
+    # Pure 2D controllable ego transition with ZERO passive contact impulses -> true 2+2 -> 2+0 passive rank dip
+    bsz = 64
+    s0 = torch.randn(bsz, 8) * 0.2
+    act = torch.randn(bsz, 6, 2)
+    s1 = s0.clone()
+    s1[:, 0:2] = s0[:, 0:2] + 0.85 * act[:, 0, :]
     batch = {
-        "observation.images.top": torch.rand(bsz, 3, 48, 48),
-        "observation.state": torch.randn(bsz, 4),
-        "next.observation.images.top": torch.rand(bsz, 3, 48, 48),
-        "next.observation.state": torch.randn(bsz, 4),
-        "action": torch.randn(bsz, 6, 2),
+        "observation.state": s0,
+        "next.observation.state": s1,
+        "action": act,
     }
-    loss, _ = policy(batch)
-    assert torch.isfinite(loss)
-    if policy.gramreg._prev_up_src is not None and policy.gramreg._prev_up_src.shape[1] > 0:
-        assert policy.gramreg._prev_up_src.shape[1] == 2
+
+    # Dip steps 1 and 2: sticky passive memory holds active_world_dim == 4 and 2 passive anchor columns
+    for _ in range(2):
+        loss, _ = policy(batch)
+        assert torch.isfinite(loss)
+        assert int(policy.active_ctrl_dim.item()) == 2
+        assert int(policy.active_world_dim.item()) == 4
+        assert int(policy.prev_up_cols.item()) == 2
+        assert policy.gramreg._prev_up_src is not None
+        assert policy.gramreg._prev_up_src.shape == (feat_dim, 2)
+
+    # Dip step 3: persistent passive rank reduction releases sticky hold to active_world_dim == 2
+    loss3, _ = policy(batch)
+    assert torch.isfinite(loss3)
+    assert int(policy.active_ctrl_dim.item()) == 2
+    assert int(policy.active_world_dim.item()) == 2
+    assert int(policy.prev_up_cols.item()) == 0
+    assert policy.gramreg._prev_up_src is not None
+    assert policy.gramreg._prev_up_src.shape == (feat_dim, 0)
 
 
-def test_subspace_lock_steps_pins_converged_projector_with_ddp_safe_gradients():
-    """subspace_lock_steps > 0 must latch projector coordinates post-convergence while keeping all grads non-None."""
+def test_subspace_lock_steps_persists_across_save_and_from_pretrained(tmp_path: Path):
+    """subspace_lock_steps > 0 must latch projector buffers, survive safetensors reload, and keep grads non-None."""
     torch.manual_seed(17)
     in_ft, out_ft = _sample_features(action_dim=2, img_hw=48)
     cfg = JEPAGramRegConfig(
@@ -371,7 +394,129 @@ def test_subspace_lock_steps_pins_converged_projector_with_ddp_safe_gradients():
         loss.backward()
         unused = [n for n, p in policy.named_parameters() if p.requires_grad and p.grad is None]
         assert unused == []
-    assert policy._locked_proj_weight is not None
+    assert bool(policy.proj_locked.item()) is True
+
+    ckpt = tmp_path / "locked_ckpt"
+    policy.save_pretrained(ckpt)
+    reloaded = JEPAGramRegPolicy.from_pretrained(ckpt)
+    assert bool(reloaded.proj_locked.item()) is True
+    assert torch.allclose(reloaded.locked_proj_weight, policy.locked_proj_weight)
+    assert torch.allclose(reloaded.locked_proj_bias, policy.locked_proj_bias)
+
+    reloaded.train()
+    reloaded.zero_grad()
+    loss_resumed, _ = reloaded(batch)
+    loss_resumed.backward()
+    unused_resumed = [n for n, p in reloaded.named_parameters() if p.requires_grad and p.grad is None]
+    assert unused_resumed == []
+
+
+def test_action_is_pad_tail_frames_are_excluded_not_selected_for_gramreg():
+    """LeRobot action_is_pad tail-padding rows must be excluded from GramReg rather than treated as play rows."""
+    torch.manual_seed(91)
+    in_ft, out_ft = _sample_features(action_dim=2, img_hw=48)
+    cfg = JEPAGramRegConfig(
+        input_features=in_ft,
+        output_features=out_ft,
+        latent_dim=8,
+        hidden_dim=48,
+        spatial_channels=4,
+        attended_value_dim=0,
+        gramreg_mode="balanced",
+        device="cpu",
+    )
+    policy = JEPAGramRegPolicy(cfg)
+    policy.train()
+
+    seen_actions: list[torch.Tensor] = []
+    orig_gram = policy.gramreg.forward
+
+    def _spy_gram(z0: torch.Tensor, a0: torch.Tensor, z1: torch.Tensor, **kw):
+        seen_actions.append(a0.detach().clone())
+        return orig_gram(z0, a0, z1, **kw)
+
+    policy.gramreg.forward = _spy_gram  # type: ignore[method-assign]
+
+    # 16 real non-zero transitions + 16 tail-padded zero-action rows (action_is_pad=True)
+    real_act = torch.ones(16, 8, 2) * 0.75
+    pad_act = torch.zeros(16, 8, 2)
+    pad_mask = torch.cat(
+        [
+            torch.zeros(16, 8, dtype=torch.bool),
+            torch.ones(16, 8, dtype=torch.bool),
+        ],
+        dim=0,
+    )
+    batch = {
+        "observation.images.top": torch.rand(32, 3, 48, 48),
+        "observation.state": torch.randn(32, 4),
+        "next.observation.images.top": torch.rand(32, 3, 48, 48),
+        "next.observation.state": torch.randn(32, 4),
+        "action": torch.cat([real_act, pad_act], dim=0),
+        "action_is_pad": pad_mask,
+    }
+    loss, _ = policy(batch)
+    assert torch.isfinite(loss)
+    assert len(seen_actions) == 1
+    assert seen_actions[0].shape == (16, 2)
+    assert float(seen_actions[0].abs().min().item()) == pytest.approx(0.75)
+
+
+def test_high_dim_state_layout_c_and_predict_preserves_training_mode():
+    """state_in_dim > 64 (70D), Layout C contiguous episode frames, and Layout B step counter must work cleanly."""
+    in_ft = {
+        "observation.images.top": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 48, 48)),
+        "observation.state": PolicyFeature(type=FeatureType.STATE, shape=(70,)),
+    }
+    out_ft = {
+        "action": PolicyFeature(type=FeatureType.ACTION, shape=(4,)),
+    }
+    cfg = JEPAGramRegConfig(
+        input_features=in_ft,
+        output_features=out_ft,
+        latent_dim=8,
+        hidden_dim=48,
+        spatial_channels=4,
+        attended_value_dim=0,
+        chunk_size=4,
+        n_action_steps=2,
+        device="cpu",
+    )
+    policy = JEPAGramRegPolicy(cfg)
+    policy.train()
+
+    # calling predict_action_chunk while policy.training is True must restore training mode
+    obs_70 = {
+        "observation.images.top": torch.rand(2, 3, 48, 48),
+        "observation.state": torch.randn(2, 70),
+    }
+    chunk_out = policy.predict_action_chunk(obs_70)
+    assert chunk_out.shape == (2, 4, 4)
+    assert policy.training is True
+
+    # Layout B shuffled single-frame batch must increment train_step_count
+    assert int(policy.train_step_count.item()) == 0
+    batch_b = {
+        "observation.images.top": torch.rand(16, 3, 48, 48),
+        "observation.state": torch.randn(16, 70),
+        "action": torch.randn(16, 4, 4),
+    }
+    loss_b, _ = policy(batch_b)
+    assert torch.isfinite(loss_b)
+    assert int(policy.train_step_count.item()) == 1
+
+    # Layout C contiguous episode_index / frame_index transition extraction
+    batch_c = {
+        "observation.images.top": torch.rand(16, 3, 48, 48),
+        "observation.state": torch.randn(16, 70),
+        "action": torch.randn(16, 4, 4),
+        "episode_index": torch.zeros(16, dtype=torch.long),
+        "frame_index": torch.arange(16, dtype=torch.long),
+    }
+    loss_c, _ = policy(batch_c)
+    assert torch.isfinite(loss_c)
+    assert int(policy.train_step_count.item()) == 2
+
 
 
 

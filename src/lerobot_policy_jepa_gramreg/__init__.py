@@ -4,7 +4,7 @@ try:
     import lerobot  # noqa: F401
 except ImportError as exc:
     raise ImportError(
-        "lerobot is not installed. Install lerobot>=0.5.0 to use lerobot_policy_jepa_gramreg."
+        "lerobot is not installed. Install lerobot>=0.7.0 to use lerobot_policy_jepa_gramreg."
     ) from exc
 
 from lerobot_policy_jepa_gramreg.configuration_jepa_gramreg import JEPAGramRegConfig
