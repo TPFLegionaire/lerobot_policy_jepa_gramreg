@@ -1,0 +1,93 @@
+{
+  "timestamp_utc": "2026-12-22T02:51:13Z",
+  "device": "NVIDIA GeForce RTX 3090",
+  "elapsed_seconds": 658.96,
+  "robowild": {
+    "seeds": [
+      11,
+      23,
+      37,
+      53,
+      71
+    ],
+    "methods": [
+      "lewm_avgpool_sigreg",
+      "swm_spotlight_vcreg",
+      "smwm_spotlight_idm",
+      "jepa_gramreg_plugin"
+    ],
+    "plugin_discovered_ranks": [
+      "2+2=4",
+      "2+2=4",
+      "2+2=4",
+      "2+2=4",
+      "2+2=4"
+    ],
+    "mean_clean_lab_success_pct": {
+      "lewm_avgpool_sigreg": 0.0,
+      "swm_spotlight_vcreg": 32.1,
+      "smwm_spotlight_idm": 31.7,
+      "jepa_gramreg_plugin": 30.4
+    },
+    "mean_lighting_clutter_success_pct": {
+      "lewm_avgpool_sigreg": 0.0,
+      "swm_spotlight_vcreg": 22.5,
+      "smwm_spotlight_idm": 24.2,
+      "jepa_gramreg_plugin": 32.5
+    },
+    "mean_full_robowild_success_pct": {
+      "lewm_avgpool_sigreg": 0.0,
+      "swm_spotlight_vcreg": 21.3,
+      "smwm_spotlight_idm": 23.8,
+      "jepa_gramreg_plugin": 28.8
+    },
+    "std_full_robowild_success_pct": {
+      "lewm_avgpool_sigreg": 0.0,
+      "swm_spotlight_vcreg": 9.9,
+      "smwm_spotlight_idm": 10.1,
+      "jepa_gramreg_plugin": 11.7
+    },
+    "per_seed_full_robowild_success_pct": {
+      "lewm_avgpool_sigreg": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "swm_spotlight_vcreg": [
+        29.2,
+        16.7,
+        31.2,
+        25.0,
+        4.2
+      ],
+      "smwm_spotlight_idm": [
+        25.0,
+        4.2,
+        31.2,
+        27.1,
+        31.2
+      ],
+      "jepa_gramreg_plugin": [
+        33.3,
+        35.4,
+        43.8,
+        20.8,
+        10.4
+      ]
+    },
+    "mean_full_robowild_puck_error": {
+      "lewm_avgpool_sigreg": 0.286,
+      "swm_spotlight_vcreg": 0.253,
+      "smwm_spotlight_idm": 0.291,
+      "jepa_gramreg_plugin": 0.258
+    },
+    "mean_robowild_latent_nuisance_pct": {
+      "lewm_avgpool_sigreg": 100.0,
+      "swm_spotlight_vcreg": 55.5,
+      "smwm_spotlight_idm": 45.8,
+      "jepa_gramreg_plugin": 1.0
+    }
+  }
+}
