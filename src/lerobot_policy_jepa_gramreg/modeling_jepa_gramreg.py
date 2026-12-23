@@ -17,6 +17,11 @@ from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_STATE
 from torch import Tensor
 
 from jepa_gramreg.atlas import GatedResidualPredictor
+from jepa_gramreg.belief import (
+    KalmanWorldBeliefFilter,
+    compute_camera_image_gate,
+    compute_spatial_softmax_precision,
+)
 from jepa_gramreg.gramreg import (
     ContactTransitiveGramReg,
     KalmanMinimalGramReg,
@@ -65,11 +70,18 @@ class _SpotlightMultimodalEncoder(nn.Module):
         self.image_keys = list(config.image_features.keys()) if config.image_features else []
         self.has_robot_state = config.robot_state_feature is not None
         self.has_env_state = config.env_state_feature is not None
+        self.cam_feat_dim = (
+            (2 * int(config.spatial_channels))
+            if (config.vision_backbone != "dinov2_vits14" and int(config.attended_value_dim) == 0)
+            else (int(config.spatial_channels) * (3 + int(config.attended_value_dim)))
+        )
 
         pre_dim = 0
         sp_ch = int(config.spatial_channels)
         val_dim = int(config.attended_value_dim)
-        cam_feat_dim = (2 * sp_ch) if (config.vision_backbone != "dinov2_vits14" and val_dim == 0) else (sp_ch * (3 + val_dim))
+        cam_feat_dim = self.cam_feat_dim
+        self.multi_cam_belief = bool(config.use_belief_filter and len(self.image_keys) > 1)
+        self.multi_cam_stems = bool(self.multi_cam_belief and config.vision_backbone != "dinov2_vits14")
 
         if self.image_keys:
             first_ft = next(iter(config.image_features.values()))
@@ -94,8 +106,37 @@ class _SpotlightMultimodalEncoder(nn.Module):
                 self.token_filter: nn.Module | None = None
                 self.value_filter: nn.Module | None = None
                 self.spatial_pool: SpatialSoftmaxPool2d | None = None
+                self.cam_conv_backbones: nn.ModuleList | None = None
+                self.cam_token_filters: nn.ModuleList | None = None
+                self.cam_value_filters: nn.ModuleList | None = None
+            elif self.multi_cam_stems:
+                self.dinov2 = None
+                self.conv_backbone = None
+                self.token_filter = None
+                self.value_filter = None
+                tok_dim = 96
+                self.cam_conv_backbones = nn.ModuleList(
+                    [
+                        _SpotlightConvTokenBackbone(in_channels=int(config.image_features[k].shape[0]), token_dim=tok_dim)
+                        for k in self.image_keys
+                    ]
+                )
+                self.cam_token_filters = nn.ModuleList(
+                    [nn.Sequential(nn.LayerNorm(tok_dim), nn.Linear(tok_dim, sp_ch)) for _ in self.image_keys]
+                )
+                self.cam_value_filters = (
+                    nn.ModuleList(
+                        [nn.Sequential(nn.LayerNorm(tok_dim), nn.Linear(tok_dim, val_dim)) for _ in self.image_keys]
+                    )
+                    if val_dim > 0
+                    else None
+                )
+                self.spatial_pool = SpatialSoftmaxPool2d(temperature=config.spotlight_temperature)
             else:
                 self.dinov2 = None
+                self.cam_conv_backbones = None
+                self.cam_token_filters = None
+                self.cam_value_filters = None
                 tok_dim = 96
                 self.conv_backbone = _SpotlightConvTokenBackbone(in_channels=in_ch, token_dim=tok_dim)
                 self.token_filter = nn.Sequential(nn.LayerNorm(tok_dim), nn.Linear(tok_dim, sp_ch))
@@ -105,13 +146,16 @@ class _SpotlightMultimodalEncoder(nn.Module):
                     else None
                 )
                 self.spatial_pool = SpatialSoftmaxPool2d(temperature=config.spotlight_temperature)
-            pre_dim += len(self.image_keys) * cam_feat_dim
+            pre_dim += cam_feat_dim if self.multi_cam_belief else (len(self.image_keys) * cam_feat_dim)
         else:
             self.dinov2 = None
             self.conv_backbone = None
             self.token_filter = None
             self.value_filter = None
             self.spatial_pool = None
+            self.cam_conv_backbones = None
+            self.cam_token_filters = None
+            self.cam_value_filters = None
 
         state_in_dim = 0
         if self.has_robot_state and config.robot_state_feature is not None:
@@ -138,31 +182,84 @@ class _SpotlightMultimodalEncoder(nn.Module):
 
         self.pre_dim = pre_dim
         self.projector = nn.Linear(pre_dim, config.latent_dim)
+        n_aux = max(0, len(self.image_keys) - 1) if self.multi_cam_belief else 0
+        cam_hid = max(64, int(config.hidden_dim) // 2)
+        self.cam_heads: nn.ModuleList | None = (
+            nn.ModuleList(
+                [
+                    nn.Sequential(
+                        nn.Linear(self.cam_feat_dim, cam_hid),
+                        nn.LayerNorm(cam_hid),
+                        nn.SiLU(),
+                        nn.Linear(cam_hid, config.latent_dim),
+                    )
+                    for _ in range(n_aux)
+                ]
+            )
+            if n_aux > 0
+            else None
+        )
+        if n_aux > 0:
+            eye_aux = torch.eye(self.cam_feat_dim, dtype=torch.float32).unsqueeze(0).repeat(n_aux, 1, 1)
+            self.register_buffer("aux_cam_proj", eye_aux)
+            self.register_buffer("aux_cam_mean", torch.zeros((n_aux, self.cam_feat_dim), dtype=torch.float32))
+        self._cached_aux_xy_curr: list[Tensor] | None = None
+        self._cached_aux_xy_next: list[Tensor] | None = None
 
-    def _encode_single_camera(self, img: Tensor) -> Tensor:
+    def _encode_single_camera_with_gate(self, img: Tensor, cam_idx: int = 0) -> tuple[Tensor, Tensor]:
         if img.ndim == 5:
             img = img[:, -1]
         if img.dtype == torch.uint8:
-            img = img.to(dtype=torch.float32) / 255.0
+            img_f = img.to(dtype=torch.float32) / 255.0
         else:
-            img = img.to(dtype=torch.float32)
+            img_f = img.to(dtype=torch.float32)
+        finite_img = torch.isfinite(img_f).reshape(img_f.shape[0], -1).all(dim=-1)
+        img_safe = torch.nan_to_num(img_f, nan=0.0, posinf=0.0, neginf=0.0)
+
         if self.dinov2 is not None:
             # DINOv2ControlAdapter expects [0, 1] float RGB and applies ImageNet mean/std internally
-            x01 = torch.clamp(img, 0.0, 1.0)
+            x01 = torch.clamp(img_safe, 0.0, 1.0)
             toks = self.dinov2.extract_tokens(x01)
-            return self.dinov2.adapter.encode_pre_projector(toks)
-        assert self.conv_backbone is not None and self.token_filter is not None and self.spatial_pool is not None
-        toks = self.conv_backbone(img)  # [B, 1024, tok_dim]
-        kp_maps = self.token_filter(toks)
-        pooled, attn = self.spatial_pool.forward_with_attention(kp_maps, grid_hw=self.conv_backbone.grid_hw)
-        if self.value_filter is not None:
-            vals = self.value_filter(toks).to(dtype=torch.float32)
+            feat = self.dinov2.adapter.encode_pre_projector(toks)
+            gate = compute_camera_image_gate(x01)
+            gate = torch.where(finite_img, gate, torch.zeros_like(gate))
+            feat = torch.where((gate > 0.0).unsqueeze(-1), feat, torch.zeros_like(feat))
+            return feat, gate
+
+        assert self.spatial_pool is not None
+        if self.multi_cam_stems:
+            assert self.cam_conv_backbones is not None and self.cam_token_filters is not None
+            c_backbone = self.cam_conv_backbones[cam_idx]
+            c_tok_filter = self.cam_token_filters[cam_idx]
+            c_val_filter = self.cam_value_filters[cam_idx] if self.cam_value_filters is not None else None
+        else:
+            assert self.conv_backbone is not None and self.token_filter is not None
+            c_backbone = self.conv_backbone
+            c_tok_filter = self.token_filter
+            c_val_filter = self.value_filter
+
+        toks = c_backbone(img_safe)  # [B, 1024, tok_dim]
+        kp_maps = c_tok_filter(toks)
+        pooled, attn = self.spatial_pool.forward_with_attention(kp_maps, grid_hw=c_backbone.grid_hw)
+        gate = compute_spatial_softmax_precision(attn, raw_image=img_f)
+        gate = torch.where(finite_img, gate, torch.zeros_like(gate))
+
+        if c_val_filter is not None:
+            vals = c_val_filter(toks).to(dtype=torch.float32)
             att_vals = torch.einsum("bkn,bnv->bkv", attn, vals).reshape(
                 toks.shape[0], self.config.spatial_channels * self.config.attended_value_dim
             )
-            return torch.cat([pooled.to(dtype=torch.float32), att_vals], dim=-1)
-        # Pure 2D spatial keypoint centroids [B, 2*K] (invariant to illumination & vignette intensity shifts)
-        return pooled[:, : 2 * self.config.spatial_channels].to(dtype=torch.float32)
+            feat = torch.cat([pooled.to(dtype=torch.float32), att_vals], dim=-1)
+        else:
+            # Pure 2D spatial keypoint centroids [B, 2*K] (invariant to illumination & vignette intensity shifts)
+            feat = pooled[:, : 2 * self.config.spatial_channels].to(dtype=torch.float32)
+        if self.config.use_belief_filter:
+            feat = torch.where((gate > 0.0).unsqueeze(-1), feat, torch.zeros_like(feat))
+        return feat, gate
+
+    def _encode_single_camera(self, img: Tensor, cam_idx: int = 0) -> Tensor:
+        feat, _ = self._encode_single_camera_with_gate(img, cam_idx=cam_idx)
+        return feat
 
     def encode_state_context(
         self,
@@ -195,6 +292,61 @@ class _SpotlightMultimodalEncoder(nn.Module):
             return raw_st
         return None
 
+    def encode_with_cameras(
+        self,
+        batch: dict[str, Tensor],
+        *,
+        key_prefix: str = "",
+        time_index: int | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
+        """Return `(z, h_pre, cam_latents [B, C, D] | None, cam_gates [B, C] | None)`."""
+        parts: list[Tensor] = []
+        gates: list[Tensor] = []
+        for c_idx, cam_key in enumerate(self.image_keys):
+            k_use = f"{key_prefix}{cam_key}" if f"{key_prefix}{cam_key}" in batch else cam_key
+            cam_t = batch[k_use]
+            if time_index is not None and cam_t.ndim == 5:
+                cam_t = cam_t[:, time_index]
+            feat_c, gate_c = self._encode_single_camera_with_gate(cam_t, cam_idx=c_idx)
+            parts.append(feat_c)
+            gates.append(gate_c)
+
+        if not parts:
+            st_ctx = self.encode_state_context(batch, key_prefix=key_prefix, time_index=time_index)
+            assert st_ctx is not None
+            h_pre = st_ctx
+            z = self.projector(h_pre)
+            return z, h_pre, None, None
+
+        h_pre = parts[0] if self.multi_cam_belief else torch.cat(parts, dim=-1)
+        if self.multi_cam_belief and len(parts) > 1:
+            xy_d = min(self.cam_feat_dim, 2 * int(self.config.spatial_channels))
+            aux_xy = [p[:, :xy_d].detach() for p in parts[1:]]
+            if key_prefix == "next." or time_index == 1:
+                self._cached_aux_xy_next = aux_xy
+            elif key_prefix == "" and time_index in (None, 0):
+                self._cached_aux_xy_curr = aux_xy
+        z = self.projector(h_pre)
+        if not self.config.use_belief_filter:
+            return z, h_pre, None, None
+
+        cam_gates = torch.stack(gates, dim=1)  # [B, C]
+        if self.cam_heads is not None and self.multi_cam_belief:
+            aux_zs: list[Tensor] = []
+            for c_i in range(len(parts) - 1):
+                p_aux = parts[c_i + 1]
+                mu_c = self.aux_cam_mean[c_i].to(device=p_aux.device, dtype=p_aux.dtype).clone()
+                pr_c = self.aux_cam_proj[c_i].to(device=p_aux.device, dtype=p_aux.dtype).clone()
+                p_clean = (p_aux - mu_c) @ pr_c + mu_c
+                g_mask = (gates[c_i + 1] > 0.0).unsqueeze(-1)
+                p_clean = torch.where(g_mask, p_clean, torch.zeros_like(p_clean))
+                aux_zs.append(self.cam_heads[c_i](p_clean))
+            cam_latents = torch.stack([z, *aux_zs], dim=1)  # [B, C, D]
+        else:
+            # Single-camera (or DINOv2) case: unified projector maps h_pre -> z [B, D]
+            cam_latents = z.unsqueeze(1).expand(-1, len(parts), -1)
+        return z, h_pre, cam_latents, cam_gates
+
     def forward(
         self,
         batch: dict[str, Tensor],
@@ -202,21 +354,7 @@ class _SpotlightMultimodalEncoder(nn.Module):
         key_prefix: str = "",
         time_index: int | None = None,
     ) -> tuple[Tensor, Tensor]:
-        parts: list[Tensor] = []
-        for cam_key in self.image_keys:
-            k_use = f"{key_prefix}{cam_key}" if f"{key_prefix}{cam_key}" in batch else cam_key
-            cam_t = batch[k_use]
-            if time_index is not None and cam_t.ndim == 5:
-                cam_t = cam_t[:, time_index]
-            parts.append(self._encode_single_camera(cam_t))
-
-        if not parts:
-            st_ctx = self.encode_state_context(batch, key_prefix=key_prefix, time_index=time_index)
-            assert st_ctx is not None
-            parts.append(st_ctx)
-
-        h_pre = torch.cat(parts, dim=-1)
-        z = self.projector(h_pre)
+        z, h_pre, _, _ = self.encode_with_cameras(batch, key_prefix=key_prefix, time_index=time_index)
         return z, h_pre
 
 
@@ -338,23 +476,35 @@ class _SubspaceFlowActionChunkHead(nn.Module):
         cond: Tensor,
         target_chunk: Tensor,
         valid_mask: Tensor | None = None,
+        *,
+        num_mc_samples: int = 4,
     ) -> Tensor:
-        """Compute quadratic late-bridge-weighted `x_1` conditional flow-matching loss."""
+        """Compute quadratic late-bridge-weighted `x_1` conditional flow-matching loss (`num_mc_samples` draws/row)."""
         bsz = cond.shape[0]
-        x1 = target_chunk.reshape(bsz, self.flat_dim)
+        k_mc = max(1, int(num_mc_samples))
+        cond_emb = self.cond_net(cond)
+        if k_mc > 1:
+            cond_emb = cond_emb.repeat(k_mc, 1)
+            target_rep = target_chunk.repeat(k_mc, 1, 1)
+            mask_rep = valid_mask.repeat(k_mc, 1, 1) if valid_mask is not None else None
+        else:
+            target_rep = target_chunk
+            mask_rep = valid_mask
+
+        n_tot = target_rep.shape[0]
+        x1 = target_rep.reshape(n_tot, self.flat_dim)
         x0 = torch.randn_like(x1)
-        tau = torch.rand((bsz, 1), device=x1.device, dtype=x1.dtype) * 0.98 + 0.01
+        tau = torch.rand((n_tot, 1), device=x1.device, dtype=x1.dtype) * 0.98 + 0.01
         x_tau = (1.0 - tau) * x0 + tau * x1
 
-        cond_emb = self.cond_net(cond)
-        x1_hat = self._denoise_x1(x_tau, tau, cond_emb).view(bsz, self.chunk_size, self.action_dim)
+        x1_hat = self._denoise_x1(x_tau, tau, cond_emb).view(n_tot, self.chunk_size, self.action_dim)
 
         # Late-bridge quadratic weight sharpens endpoint bifurcation resolution near tau -> 1
-        w_tau = (0.5 + 1.5 * (tau * tau)).view(bsz, 1, 1)
-        sq_err = w_tau * (x1_hat - target_chunk).square()
-        if valid_mask is not None:
-            denom = (valid_mask.sum() * sq_err.shape[-1]).clamp_min(1.0)
-            return (sq_err * valid_mask).sum() / denom
+        w_tau = (0.5 + 1.5 * (tau * tau)).view(n_tot, 1, 1)
+        sq_err = w_tau * (x1_hat - target_rep).square()
+        if mask_rep is not None:
+            denom = (mask_rep.sum() * sq_err.shape[-1]).clamp_min(1.0)
+            return (sq_err * mask_rep).sum() / denom
         return sq_err.mean()
 
     @torch.no_grad()
@@ -435,7 +585,21 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             nn.SiLU(),
             nn.Linear(config.hidden_dim, self.action_dim),
         )
-        chunk_cond_dim = self.latent_dim + (self.encoder.state_embed_dim if self.encoder.image_keys else 0)
+        self.use_visual_belief = bool(config.use_belief_filter and len(self.encoder.image_keys) > 0)
+        self.belief_filter: KalmanWorldBeliefFilter | None = (
+            KalmanWorldBeliefFilter(
+                latent_dim=self.latent_dim,
+                num_cameras=len(self.encoder.image_keys),
+                init_prior_precision=config.belief_init_prior_precision,
+                init_camera_precision=config.belief_init_camera_precision,
+                velocity_ema_beta=config.belief_velocity_ema_beta,
+                learnable_precisions=True,
+            )
+            if self.use_visual_belief
+            else None
+        )
+        vel_dim = self.latent_dim if (self.use_visual_belief and config.belief_include_velocity) else 0
+        chunk_cond_dim = self.latent_dim + vel_dim + (self.encoder.state_embed_dim if self.encoder.image_keys else 0)
         if config.chunk_head_type == "flow_matching":
             self.flow_chunk_head: _SubspaceFlowActionChunkHead | None = _SubspaceFlowActionChunkHead(
                 cond_dim=chunk_cond_dim,
@@ -502,8 +666,9 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         self.register_buffer("proj_locked", torch.tensor(False, dtype=torch.bool))
         self.register_buffer("locked_proj_weight", torch.zeros_like(self.encoder.projector.weight))
         self.register_buffer("locked_proj_bias", torch.zeros_like(self.encoder.projector.bias))
+        anchor_cams = 1 if self.encoder.multi_cam_belief else len(self.encoder.image_keys)
         anchor_dim = (
-            len(self.encoder.image_keys) * 2 * int(self.config.spatial_channels)
+            anchor_cams * 2 * int(self.config.spatial_channels)
             if self.encoder.image_keys
             else min(self.encoder.pre_dim, max(32, self.latent_dim * 2))
         )
@@ -515,6 +680,9 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         self._last_ctc_rank = 0
         self._last_holo_pruned = 0
         self._rank_dip_streak = 0
+        self._aux_ctc_windows: list[tuple[Tensor, Tensor, Tensor] | None] = [
+            None for _ in range(max(0, len(self.encoder.image_keys) - 1) if self.encoder.multi_cam_belief else 0)
+        ]
         self._hierarchical_planner: Any | None = None
         self._action_queue: deque[Tensor] = deque([], maxlen=self.config.n_action_steps)
         self.reset()
@@ -535,10 +703,31 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         strict: bool = False,
         **kwargs: Any,
     ) -> JEPAGramRegPolicy:
-        """Load checkpoint with transparent v0.1.0 backward-compatibility when `chunk_head_type` is absent."""
-        local_cfg_path = Path(pretrained_name_or_path) / "config.json"
-        if config is None and local_cfg_path.is_file():
-            raw_cfg = json.loads(local_cfg_path.read_text(encoding="utf-8"))
+        """Load checkpoint with transparent v0.1.0/v0.2.0 backward-compatibility."""
+        cfg_file: Path | None = None
+        cand_local = Path(pretrained_name_or_path) / "config.json"
+        if cand_local.is_file():
+            cfg_file = cand_local
+        elif config is None and isinstance(pretrained_name_or_path, str) and "/" in pretrained_name_or_path:
+            try:
+                from huggingface_hub import hf_hub_download
+
+                dl = hf_hub_download(
+                    repo_id=pretrained_name_or_path,
+                    filename="config.json",
+                    force_download=force_download,
+                    proxies=proxies,
+                    token=token,
+                    cache_dir=str(cache_dir) if cache_dir is not None else None,
+                    local_files_only=local_files_only,
+                    revision=revision,
+                )
+                cfg_file = Path(dl)
+            except Exception:  # noqa: BLE001
+                cfg_file = None
+
+        if config is None and cfg_file is not None and cfg_file.is_file():
+            raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
             loaded_cfg = JEPAGramRegConfig.from_pretrained(
                 pretrained_name_or_path,
                 force_download=force_download,
@@ -553,6 +742,8 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 loaded_cfg.chunk_head_type = "deterministic"
             if "gramreg_mode" not in raw_cfg:
                 loaded_cfg.gramreg_mode = "contact_transitive"
+            if "use_belief_filter" not in raw_cfg:
+                loaded_cfg.use_belief_filter = False
             config = loaded_cfg
         return super().from_pretrained(
             pretrained_name_or_path,
@@ -576,8 +767,10 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         return [p for p in self.parameters() if p.requires_grad]
 
     def reset(self) -> None:
-        """Clear cached action chunk queue at episode start (`env.reset()`)."""
+        """Clear cached action chunk queue and online belief filter state at episode start (`env.reset()`)."""
         self._action_queue = deque([], maxlen=self.config.n_action_steps)
+        if self.belief_filter is not None:
+            self.belief_filter.reset()
 
     @property
     def ctrl_basis(self) -> Tensor:
@@ -722,12 +915,53 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         self.basis_initialized.fill_(True)
         return d_c, self._last_ctc_rank, d_w, self._last_holo_pruned
 
-    def _compose_chunk_head_input(self, z_world: Tensor, batch: dict[str, Tensor]) -> Tensor:
+    def _compose_chunk_head_input(
+        self,
+        z_world: Tensor,
+        batch: dict[str, Tensor],
+        *,
+        z_vel: Tensor | None = None,
+    ) -> Tensor:
+        parts: list[Tensor] = [z_world]
+        if self.use_visual_belief and self.config.belief_include_velocity:
+            parts.append(z_vel if z_vel is not None else torch.zeros_like(z_world))
         if self.encoder.image_keys and self.encoder.state_embed_dim > 0:
             st_ctx = self.encoder.encode_state_context(batch)
             if st_ctx is not None:
-                return torch.cat([z_world, st_ctx], dim=-1)
-        return z_world
+                parts.append(st_ctx)
+        return torch.cat(parts, dim=-1) if len(parts) > 1 else parts[0]
+
+    def _active_world_basis_or_none(self, device: torch.device, dtype: torch.dtype) -> Tensor | None:
+        if not bool(self.basis_initialized.item()):
+            return None
+        return self.world_basis.to(device=device, dtype=dtype)
+
+    def _sample_training_occlusion_gates(
+        self,
+        cam_gates: Tensor,
+        *,
+        allow_total_blackout: bool,
+        prob_scale: float = 1.0,
+    ) -> Tensor:
+        """Apply stochastic single-camera (and brief dual-camera when prior exists) dropout during training."""
+        p_drop = float(self.config.belief_camera_dropout_prob) * float(prob_scale)
+        if not self.training or p_drop <= 0.0:
+            return cam_gates
+        bsz, n_cams = cam_gates.shape
+        if n_cams == 1:
+            if not allow_total_blackout:
+                return cam_gates
+            keep = (torch.rand((bsz, 1), device=cam_gates.device) >= (0.5 * p_drop)).to(dtype=cam_gates.dtype)
+            return cam_gates * keep
+
+        keep = (torch.rand((bsz, n_cams), device=cam_gates.device) >= p_drop).to(dtype=cam_gates.dtype)
+        if not allow_total_blackout:
+            all_dropped = keep.sum(dim=1) == 0
+            if bool(all_dropped.any().item()):
+                rescue_c = torch.randint(0, n_cams, (bsz,), device=cam_gates.device)
+                rescue_oh = F.one_hot(rescue_c, num_classes=n_cams).to(dtype=cam_gates.dtype)
+                keep = torch.where(all_dropped.unsqueeze(-1), rescue_oh, keep)
+        return cam_gates * keep
 
     def _extract_transition_targets(
         self,
@@ -754,6 +988,10 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             fr = batch["frame_index"].reshape(-1)
             valid = (ep[:-1] == ep[1:]) & ((fr[1:] - fr[:-1]) == 1)
             if int(valid.sum().item()) >= 12:
+                if self.encoder._cached_aux_xy_curr is not None:
+                    prev_aux = self.encoder._cached_aux_xy_curr
+                    self.encoder._cached_aux_xy_curr = [x[:-1][valid] for x in prev_aux]
+                    self.encoder._cached_aux_xy_next = [x[1:][valid] for x in prev_aux]
                 return (
                     z_curr[:-1][valid],
                     a_first[:-1][valid],
@@ -766,13 +1004,12 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         return z_curr, a_first, z_curr, h_curr, h_curr, False
 
     def _gramreg_pre_features(self, h0: Tensor, h1: Tensor) -> tuple[Tensor, Tensor]:
-        """Extract pure 2D SpatialSoftmax keypoint coordinates `[B, 2*K*cams]` when available."""
+        """Extract pure 2D SpatialSoftmax keypoint coordinates `[B, 2*K*anchor_cams]` when available."""
         if self.encoder.image_keys:
             sp_ch = int(self.config.spatial_channels)
-            val_dim = int(self.config.attended_value_dim)
-            stride = sp_ch * (3 + val_dim)
-            n_cams = len(self.encoder.image_keys)
-            if h0.shape[1] == n_cams * stride:
+            stride = int(self.encoder.cam_feat_dim)
+            n_cams = 1 if self.encoder.multi_cam_belief else len(self.encoder.image_keys)
+            if h0.shape[1] == n_cams * stride and stride >= 2 * sp_ch:
                 xy0_parts = []
                 xy1_parts = []
                 for c_i in range(n_cams):
@@ -792,7 +1029,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         """Broadcast rank-0 subspace and lock buffers across DDP replicas so world bases never diverge."""
         if not self._is_ddp_active():
             return
-        for buf in (
+        sync_bufs: list[Tensor] = [
             self.ctrl_basis_full,
             self.active_ctrl_dim,
             self.world_basis_full,
@@ -805,11 +1042,194 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             self.prev_uc_cols,
             self.prev_up_anchor,
             self.prev_up_cols,
-        ):
+        ]
+        if hasattr(self.encoder, "aux_cam_proj") and hasattr(self.encoder, "aux_cam_mean"):
+            sync_bufs.extend([self.encoder.aux_cam_proj, self.encoder.aux_cam_mean])
+        for buf in sync_bufs:
             dist.broadcast(buf, src=0)
         d_c = int(self.active_ctrl_dim.item())
         d_w = int(self.active_world_dim.item())
         self._last_ctc_rank = max(0, d_w - d_c)
+
+    @torch.no_grad()
+    def _update_aux_camera_clean_subspaces(
+        self,
+        a_tr0: Tensor,
+        row_mask: Tensor | None,
+        *,
+        force_refresh: bool = False,
+        step_idx: int = 0,
+    ) -> None:
+        """Prune holonomic shadows & moving clutter on auxiliary cameras (`c >= 1`) via Theorem 13 CTC unmixing."""
+        if (
+            not self.training
+            or not self.encoder.multi_cam_belief
+            or self.encoder.cam_heads is None
+            or not isinstance(self.gramreg, ContactTransitiveGramReg)
+        ):
+            return
+        aux0_list = self.encoder._cached_aux_xy_curr
+        aux1_list = self.encoder._cached_aux_xy_next
+        if aux0_list is None or aux1_list is None or len(aux0_list) != len(aux1_list):
+            return
+        if aux0_list[0].shape[0] != a_tr0.shape[0] or aux1_list[0].shape[0] != a_tr0.shape[0]:
+            return
+
+        win_cap = max(256, int(self.config.ctc_window_size))
+        for c_i in range(len(aux0_list)):
+            hc0 = aux0_list[c_i]
+            hc1 = aux1_list[c_i]
+            ac0 = a_tr0.detach()
+            if row_mask is not None and row_mask.shape[0] == hc0.shape[0]:
+                hc0, ac0, hc1 = hc0[row_mask], ac0[row_mask], hc1[row_mask]
+            if hc0.shape[0] < 12:
+                continue
+            prev_w = self._aux_ctc_windows[c_i]
+            if prev_w is None:
+                w0, wa, w1 = hc0, ac0, hc1
+            else:
+                w0 = torch.cat([prev_w[0], hc0], dim=0)[-win_cap:]
+                wa = torch.cat([prev_w[1], ac0], dim=0)[-win_cap:]
+                w1 = torch.cat([prev_w[2], hc1], dim=0)[-win_cap:]
+            self._aux_ctc_windows[c_i] = (w0, wa, w1)
+
+            xy_d = int(w0.shape[1])
+            min_need = max(128, 4 * xy_d)
+            if w0.shape[0] < min_need:
+                continue
+            if not force_refresh and (step_idx % 12 != 0):
+                continue
+            sp_ch = int(self.config.spatial_channels)
+            aux_stem_frozen = (
+                self.encoder.cam_conv_backbones is not None
+                and self.encoder.cam_token_filters is not None
+                and c_i + 1 < len(self.encoder.cam_conv_backbones)
+                and not any(p.requires_grad for p in self.encoder.cam_conv_backbones[c_i + 1].parameters())
+                and not any(p.requires_grad for p in self.encoder.cam_token_filters[c_i + 1].parameters())
+            )
+            if self.encoder.dinov2 is None and xy_d == 2 * sp_ch and sp_ch >= 4 and aux_stem_frozen:
+                proj_mat = self._select_clean_spatial_keypoint_projector(w0, wa, w1, sp_ch=sp_ch)
+                self.encoder.aux_cam_proj[c_i].copy_(
+                    torch.eye(self.encoder.cam_feat_dim, device=w0.device, dtype=torch.float32)
+                )
+                self.encoder.aux_cam_proj[c_i, :xy_d, :xy_d].copy_(proj_mat)
+                self.encoder.aux_cam_mean[c_i].zero_()
+                self.encoder.aux_cam_mean[c_i, :xy_d].copy_(w0.mean(dim=0))
+            else:
+                u_wc_raw, _, _, _ = infer_contact_transitive_subspace(
+                    w0,
+                    wa,
+                    w1,
+                    horizon=self.config.gramreg_horizon,
+                    fisher_wachter_safety=self.config.fisher_wachter_safety,
+                    impulse_cca_safety=self.config.impulse_cca_safety,
+                    min_contact_event_fraction=self.config.min_contact_event_fraction,
+                    obs_mp_safety=self.config.obs_mp_safety,
+                    ctc_quench_deadzone=False,
+                )
+                u_wc = u_wc_raw.to(device=w0.device, dtype=torch.float32)
+                if u_wc.shape[1] >= 1:
+                    self.encoder.aux_cam_proj[c_i].copy_(
+                        torch.eye(self.encoder.cam_feat_dim, device=w0.device, dtype=torch.float32)
+                    )
+                    self.encoder.aux_cam_proj[c_i, :xy_d, :xy_d].copy_(u_wc @ u_wc.T)
+                    self.encoder.aux_cam_mean[c_i].zero_()
+                    self.encoder.aux_cam_mean[c_i, :xy_d].copy_(w0.mean(dim=0))
+
+    @torch.no_grad()
+    def _select_clean_spatial_keypoint_projector(
+        self,
+        w0: Tensor,
+        wa: Tensor,
+        w1: Tensor,
+        *,
+        sp_ch: int,
+    ) -> Tensor:
+        """Select non-holonomic actuated + contact-transitive 2D `(x_k, y_k)` keypoints on oblique cameras."""
+        n_n = int(w0.shape[0])
+        dev = w0.device
+        w0_f = w0.to(dtype=torch.float32)
+        w1_f = w1.to(dtype=torch.float32)
+        wa_f = wa.to(dtype=torch.float32)
+        dh = w1_f - w0_f
+        ones = torch.ones((n_n, 1), device=dev, dtype=torch.float32)
+
+        def _ridge_solve(x_mat: Tensor, y_mat: Tensor, reg: float = 1.0e-5) -> Tensor:
+            """SPD ridge solver avoiding CUDA `gels` rank-deficient NaN/Inf on collinear or border keypoints."""
+            p_cols = int(x_mat.shape[1])
+            scale = 1.0 / float(max(int(x_mat.shape[0]), 1))
+            gram = (x_mat.T @ x_mat) * scale + reg * torch.eye(p_cols, device=x_mat.device, dtype=x_mat.dtype)
+            rhs = (x_mat.T @ y_mat) * scale
+            return torch.linalg.solve(gram, rhs)
+
+        act_r2 = torch.zeros((sp_ch,), device=dev, dtype=torch.float32)
+        for k in range(sp_ch):
+            pk0 = torch.stack([w0_f[:, k], w0_f[:, sp_ch + k]], dim=1)
+            yk = torch.stack([dh[:, k], dh[:, sp_ch + k]], dim=1)
+            x0 = torch.cat([pk0, ones], dim=1)
+            xa = torch.cat([pk0, wa_f, ones], dim=1)
+            r0 = yk - x0 @ _ridge_solve(x0, yk)
+            ra = yk - xa @ _ridge_solve(xa, yk)
+            act_r2[k] = (1.0 - ra.square().sum() / (r0.square().sum() + 1.0e-8)).clamp_min(0.0)
+
+        mp_act = 6.0 * float(wa_f.shape[1]) / float(max(n_n, 1))
+        ctrl_kps: list[int] = []
+        for k in torch.argsort(act_r2, descending=True).tolist():
+            if float(act_r2[k].item()) <= max(0.08, mp_act):
+                continue
+            pk = torch.stack([w0_f[:, k], w0_f[:, sp_ch + k]], dim=1)
+            if ctrl_kps:
+                c_pts = torch.cat([torch.stack([w0_f[:, c], w0_f[:, sp_ch + c]], dim=1) for c in ctrl_kps], dim=1)
+                poly = [c_pts, c_pts.square()]
+                for i in range(c_pts.shape[1]):
+                    for j in range(i + 1, c_pts.shape[1]):
+                        poly.append(c_pts[:, i : i + 1] * c_pts[:, j : j + 1])
+                xp = torch.cat([*poly, ones], dim=1)
+                pred_p = xp @ _ridge_solve(xp, pk)
+                holo_r2 = 1.0 - (pk - pred_p).square().sum() / ((pk - pk.mean(dim=0)).square().sum() + 1.0e-8)
+                if float(holo_r2.item()) > 0.35:
+                    continue
+            ctrl_kps.append(int(k))
+        if not ctrl_kps:
+            ctrl_kps = [int(torch.argmax(act_r2).item())]
+
+        ctc_kps: list[int] = []
+        max_ctc_kps = max(0, (int(self._last_ctc_rank) + 1) // 2)
+        if max_ctc_kps > 0:
+            c_all = torch.cat([torch.stack([w0_f[:, c], w0_f[:, sp_ch + c]], dim=1) for c in ctrl_kps], dim=1)
+            dc_all = torch.cat([torch.stack([dh[:, c], dh[:, sp_ch + c]], dim=1) for c in ctrl_kps], dim=1)
+            poly_c = torch.cat([c_all, c_all.square(), ones], dim=1)
+            fisher_min = max(4.0, 5.5 * float(self.config.fisher_wachter_safety))
+            imp_scale = max(1.5, 1.65 * float(self.config.impulse_cca_safety))
+            cands: list[tuple[float, float, int]] = []
+            for k in range(sp_ch):
+                if k in ctrl_kps:
+                    continue
+                pk0 = torch.stack([w0_f[:, k], w0_f[:, sp_ch + k]], dim=1)
+                pred_c = poly_c @ _ridge_solve(poly_c, pk0)
+                holo_pos_r2 = 1.0 - (pk0 - pred_c).square().sum() / ((pk0 - pk0.mean(dim=0)).square().sum() + 1.0e-8)
+                if float(holo_pos_r2.item()) > 0.25:
+                    continue
+                yk = torch.stack([dh[:, k], dh[:, sp_ch + k]], dim=1)
+                x0 = torch.cat([pk0, ones], dim=1)
+                x_imp = torch.cat([pk0, c_all, wa_f, dc_all, ones], dim=1)
+                r0 = yk - x0 @ _ridge_solve(x0, yk)
+                ri = yk - x_imp @ _ridge_solve(x_imp, yk)
+                imp_r2 = float((1.0 - ri.square().sum() / (r0.square().sum() + 1.0e-8)).clamp_min(0.0).item())
+                ss, _ = torch.sort(r0.square().sum(dim=-1))
+                fisher = float((ss[int(0.85 * n_n) :].mean() / (ss[: max(1, int(0.60 * n_n))].mean() + 1.0e-7)).item())
+                if imp_r2 > max(0.045, imp_scale * mp_act) and fisher > fisher_min:
+                    cands.append((imp_r2 * math.log1p(fisher), imp_r2, int(k)))
+            if cands:
+                cands.sort(reverse=True)
+                best_imp = max(c[1] for c in cands)
+                ctc_kps = [c[2] for c in cands if c[1] >= 0.55 * best_imp][:max_ctc_kps]
+
+        keep_mask = torch.zeros((2 * sp_ch,), device=dev, dtype=torch.float32)
+        for k in [*ctrl_kps, *ctc_kps]:
+            keep_mask[k] = 1.0
+            keep_mask[sp_ch + k] = 1.0
+        return torch.diag(keep_mask)
 
     def _restore_persisted_ctc_anchors(self, feat_dim: int, device: torch.device) -> None:
         """Hydrate ContactTransitiveGramReg anchor bases from persisted safetensors buffers after checkpoint load."""
@@ -846,8 +1266,10 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         step_idx = int(self.train_step_count.item())
         if self.training:
             self.train_step_count.add_(1)
+        self.encoder._cached_aux_xy_curr = None
+        self.encoder._cached_aux_xy_next = None
 
-        z_curr, h_curr = self.encoder(batch)
+        z_curr, h_curr, cam_latents_curr, cam_gates_curr = self.encoder.encode_with_cameras(batch)
         raw_act = batch[ACTION].to(dtype=torch.float32)
         if raw_act.ndim == 2:
             target_chunk = raw_act.unsqueeze(1).expand(-1, self.config.chunk_size, -1)
@@ -897,6 +1319,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                     self._restore_persisted_ctc_anchors(int(hk0_d.shape[1]), hk0_d.device)
                     z_proj0, z_proj1 = z_proj0_det, z_proj1_det
                     z_g0, a_g0, z_g1, h_g0, h_g1 = z_proj0, a_tr0, z_proj1, hk0_d, hk1_d
+                    gram_row_mask: Tensor | None = None
                     # 1. Explicit play mask (`is_play`) isolates exploratory play rows when mixed with demos.
                     # 2. Otherwise, if `pad.time.action` / `action_is_pad` marks LeRobot end-of-episode tail
                     #    padding frames, EXCLUDE step-0 padded rows so zero-action tail padding never corrupts GramReg!
@@ -905,6 +1328,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                         if int(play_m.sum().item()) >= 16:
                             z_g0, a_g0, z_g1 = z_proj0[play_m], a_tr0[play_m], z_proj1[play_m]
                             h_g0, h_g1 = hk0_d[play_m], hk1_d[play_m]
+                            gram_row_mask = play_m
                     else:
                         p_key = (
                             "pad.time.action"
@@ -918,6 +1342,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                             if int(valid_tr.sum().item()) >= 12:
                                 z_g0, a_g0, z_g1 = z_proj0[valid_tr], a_tr0[valid_tr], z_proj1[valid_tr]
                                 h_g0, h_g1 = hk0_d[valid_tr], hk1_d[valid_tr]
+                                gram_row_mask = valid_tr
 
                     if isinstance(self.gramreg, ContactTransitiveGramReg):
                         if self._is_ddp_active() and self.gramreg.window_size > 0:
@@ -980,7 +1405,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                             and ctc_rk == 0
                             and float(diag_ctc.max_fisher_contact_ratio) <= float(diag_ctc.fisher_wachter_threshold)
                         )
-                        if (
+                        will_lock = (
                             lock_s > 0
                             and step_idx >= lock_s
                             and (
@@ -994,7 +1419,11 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                                 )
                                 or step_idx >= lock_s + 96
                             )
-                        ):
+                        )
+                        self._update_aux_camera_clean_subspaces(
+                            a_tr0, gram_row_mask, force_refresh=will_lock, step_idx=step_idx
+                        )
+                        if will_lock:
                             self.locked_proj_weight.copy_(self.encoder.projector.weight.detach())
                             self.locked_proj_bias.copy_(self.encoder.projector.bias.detach())
                             self.proj_locked.fill_(True)
@@ -1008,7 +1437,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                         world_rk = int(self.active_world_dim.item())
                         holo_rk = self._last_holo_pruned
             else:
-                loss_gram = 1.0e-2 * z_tr0.square().mean()
+                loss_gram = 0.05 * z_tr0.square().mean()
                 ctrl_rk = int(self.active_ctrl_dim.item())
                 ctc_rk = self._last_ctc_rank
                 world_rk = int(self.active_world_dim.item())
@@ -1033,11 +1462,167 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         # initialized (post-warmup), detach z_world into chunk_head so imitation-learning task shortcuts
         # cannot re-inject holonomic cast shadows into the world-model projector!
         z_world = self.project_to_world_subspace(z_curr)
-        if self.training and not bool(self.basis_initialized.item()):
-            z_vis_head = z_curr
+        z_vel_head: Tensor | None = None
+        loss_belief = torch.zeros((), device=z_curr.device, dtype=z_curr.dtype)
+
+        if self.belief_filter is not None and cam_latents_curr is not None and cam_gates_curr is not None:
+            u_w_opt = self._active_world_basis_or_none(z_curr.device, z_curr.dtype)
+            z_world_target = (z_world if bool(self.basis_initialized.item()) else z_curr).detach()
+
+            # 1. Align auxiliary camera heads (c >= 1) onto Camera 0's canonical U_world coordinates
+            #    without whitening inter-camera 3D shading/perspective residuals!
+            loss_cam_align = torch.zeros((), device=z_curr.device, dtype=z_curr.dtype)
+            if self.encoder.cam_heads is not None and cam_latents_curr.shape[1] > 1:
+                n_aux = cam_latents_curr.shape[1] - 1
+                for c_i in range(1, cam_latents_curr.shape[1]):
+                    zc_w = self.project_to_world_subspace(cam_latents_curr[:, c_i])
+                    g_ci = (cam_gates_curr[:, c_i : c_i + 1] * (cam_gates_curr[:, 0:1] > 0.0).to(dtype=z_curr.dtype)).detach()
+                    denom_ci = (g_ci.sum() * zc_w.shape[-1]).clamp_min(1.0)
+                    loss_cam_align = loss_cam_align + ((zc_w - z_world_target).square() * g_ci).sum() / denom_ci
+                loss_cam_align = loss_cam_align / float(n_aux)
+
+            # Detach Camera 0 inside belief-calibration inputs because z_world_target = sg(P_world(z_0)):
+            # differentiating ||(1-b)*w_prior + b*z_0 - sg(z_0)||^2 w.r.t. z_0 would yield concave -b(1-b)*z_0!
+            if cam_latents_curr.shape[1] > 1:
+                cam_lat_cal = torch.cat([cam_latents_curr[:, :1].detach(), cam_latents_curr[:, 1:]], dim=1)
+            else:
+                cam_lat_cal = cam_latents_curr.detach()
+
+            # Detach canonical U_world observations before action-chunk conditioning once basis is initialized
+            # so imitation gradients never leak cast shadows back into Camera 0's projector!
+            cam_lat_for_head = cam_latents_curr.detach() if (self.training and bool(self.basis_initialized.item())) else cam_latents_curr
+            drop_ready = step_idx >= max(int(self.config.gramreg_warmup_steps), int(self.config.subspace_lock_steps))
+
+            # 2. Causal belief & velocity fusion (with optional prev.observation.* or contiguous transition history)
+            has_prev_obs = any(k.startswith("prev.observation.") for k in batch) and ("prev.action" in batch)
+            if has_prev_obs:
+                _, _, cam_lat_prev, cam_gates_prev = self.encoder.encode_with_cameras(batch, key_prefix="prev.")
+                assert cam_lat_prev is not None and cam_gates_prev is not None
+                w_prev_b, _, _ = self.belief_filter.fuse_single_step(
+                    cam_lat_prev.detach(),
+                    cam_gates_prev.detach(),
+                    w_prior=None,
+                    world_basis=u_w_opt,
+                )
+                prev_act = batch["prev.action"].to(device=z_curr.device, dtype=torch.float32)
+                if prev_act.ndim == 3:
+                    prev_act = prev_act[:, 0, :]
+                w_prior_curr = self.project_to_world_subspace(self.predictor(w_prev_b.detach(), prev_act))
+                prev_pad_mask = (
+                    batch["prev_is_pad"].reshape(-1).to(device=z_curr.device, dtype=torch.bool)
+                    if "prev_is_pad" in batch
+                    else torch.zeros((z_curr.shape[0],), device=z_curr.device, dtype=torch.bool)
+                )
+                valid_prev_col = (~prev_pad_mask).unsqueeze(-1)
+
+                gates_occ_cal = self._sample_training_occlusion_gates(cam_gates_curr, allow_total_blackout=True)
+                w_cal_prior, _, _ = self.belief_filter.fuse_single_step(
+                    cam_lat_cal,
+                    gates_occ_cal,
+                    w_prior=w_prior_curr,
+                    w_prev=w_prev_b.detach(),
+                    world_basis=u_w_opt,
+                )
+                gates_noprior_cal = self._sample_training_occlusion_gates(cam_gates_curr, allow_total_blackout=False)
+                w_cal_noprior, _, _ = self.belief_filter.fuse_single_step(
+                    cam_lat_cal,
+                    gates_noprior_cal,
+                    w_prior=None,
+                    world_basis=u_w_opt,
+                )
+                w_cal_eff = torch.where(valid_prev_col, w_cal_prior, w_cal_noprior) + 0.0 * torch.nan_to_num(
+                    w_cal_prior, nan=0.0, posinf=0.0, neginf=0.0
+                )
+                loss_belief = F.mse_loss(w_cal_eff, z_world_target) + 2.5 * loss_cam_align
+
+                gates_head = (
+                    self._sample_training_occlusion_gates(
+                        cam_gates_curr, allow_total_blackout=False, prob_scale=0.35
+                    )
+                    if drop_ready
+                    else cam_gates_curr
+                )
+                w_curr_prior, vel_curr_prior, _ = self.belief_filter.fuse_single_step(
+                    cam_lat_for_head,
+                    gates_head.detach(),
+                    w_prior=w_prior_curr.detach(),
+                    w_prev=w_prev_b.detach(),
+                    world_basis=u_w_opt,
+                )
+                w_curr_noprior, _, _ = self.belief_filter.fuse_single_step(
+                    cam_lat_for_head,
+                    gates_head.detach(),
+                    w_prior=None,
+                    world_basis=u_w_opt,
+                )
+                z_vis_head = torch.where(valid_prev_col, w_curr_prior, w_curr_noprior)
+                z_vel_head = torch.where(valid_prev_col, vel_curr_prior, torch.zeros_like(vel_curr_prior))
+            else:
+                # Calibrate prior & camera precisions on (t -> t+1) when next.* exists, or zero-action self-prior on Layout B
+                if has_real_next and any(k.startswith("next.observation.") for k in batch):
+                    _, _, cam_lat_next, cam_gates_next = self.encoder.encode_with_cameras(batch, key_prefix="next.")
+                    assert cam_lat_next is not None and cam_gates_next is not None
+                    if cam_lat_next.shape[1] > 1:
+                        cam_lat_next_cal = torch.cat([cam_lat_next[:, :1].detach(), cam_lat_next[:, 1:]], dim=1)
+                    else:
+                        cam_lat_next_cal = cam_lat_next.detach()
+                    w0_b, _, _ = self.belief_filter.fuse_single_step(
+                        cam_lat_cal,
+                        cam_gates_curr,
+                        w_prior=None,
+                        world_basis=u_w_opt,
+                    )
+                    w_prior_next = self.project_to_world_subspace(self.predictor(w0_b.detach(), a_first))
+                    gates_next_occ = self._sample_training_occlusion_gates(cam_gates_next, allow_total_blackout=True)
+                    w1_b, _, _ = self.belief_filter.fuse_single_step(
+                        cam_lat_next_cal,
+                        gates_next_occ,
+                        w_prior=w_prior_next,
+                        w_prev=w0_b.detach(),
+                        world_basis=u_w_opt,
+                    )
+                    z1_target = self.project_to_world_subspace(z_tr1).detach()
+                    loss_belief = F.mse_loss(w1_b, z1_target) + 0.5 * F.mse_loss(w0_b, z_world_target) + 2.5 * loss_cam_align
+                else:
+                    w_prior_self = self.project_to_world_subspace(
+                        self.predictor(z_world_target, torch.zeros_like(a_first))
+                    )
+                    gates_occ_b = self._sample_training_occlusion_gates(cam_gates_curr, allow_total_blackout=False)
+                    w0_b, _, _ = self.belief_filter.fuse_single_step(
+                        cam_lat_cal,
+                        gates_occ_b,
+                        w_prior=w_prior_self,
+                        world_basis=u_w_opt,
+                    )
+                    loss_belief = F.mse_loss(w0_b, z_world_target) + 2.5 * loss_cam_align
+
+                gates_head = self._sample_training_occlusion_gates(cam_gates_curr, allow_total_blackout=False)
+                w_head, vel_head, _ = self.belief_filter.fuse_single_step(
+                    cam_latents_curr.detach() if bool(self.basis_initialized.item()) else cam_latents_curr,
+                    gates_head,
+                    w_prior=None,
+                    world_basis=u_w_opt,
+                )
+                # Populate real incoming velocity on contiguous Layout C rows when available
+                if "episode_index" in batch and "frame_index" in batch and z_curr.shape[0] >= 2:
+                    ep = batch["episode_index"].reshape(-1)
+                    fr = batch["frame_index"].reshape(-1)
+                    contig = (ep[1:] == ep[:-1]) & ((fr[1:] - fr[:-1]) == 1)
+                    vel_full = torch.zeros_like(w_head)
+                    if bool(contig.any().item()):
+                        vel_full[1:][contig] = self.project_to_world_subspace(
+                            w_head[1:][contig].detach() - w_head[:-1][contig].detach()
+                        )
+                    vel_head = vel_full
+                z_vis_head = w_head
+                z_vel_head = vel_head
         else:
-            z_vis_head = z_world.detach() if self.training else z_world
-        chunk_in = self._compose_chunk_head_input(z_vis_head, batch)
+            if self.training and not bool(self.basis_initialized.item()):
+                z_vis_head = z_curr
+            else:
+                z_vis_head = z_world.detach() if self.training else z_world
+
+        chunk_in = self._compose_chunk_head_input(z_vis_head, batch, z_vel=z_vel_head)
         pad_key = "pad.time.action" if "pad.time.action" in batch else ("action_is_pad" if "action_is_pad" in batch else None)
         valid_mask: Tensor | None = None
         if pad_key is not None:
@@ -1061,12 +1646,14 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             + self.config.jepa_pred_coeff * loss_pred
             + self.config.idm_coeff * loss_idm
             + self.config.gramreg_coeff * loss_gram
+            + self.config.belief_loss_coeff * loss_belief
         )
         loss_dict: dict[str, Any] = {
             "action_l1_loss": float(loss_action.detach().item()),
             "jepa_pred_loss": float(loss_pred.detach().item()),
             "idm_loss": float(loss_idm.detach().item()),
             "gramreg_loss": float(loss_gram.detach().item()),
+            "belief_loss": float(loss_belief.detach().item()),
             "controllable_rank": int(ctrl_rk),
             "contact_transitive_rank": int(ctc_rk),
             "world_rank": int(world_rk),
@@ -1076,7 +1663,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
 
     @torch.no_grad()
     def predict_action_chunk(self, batch: dict[str, Tensor], **kwargs: Any) -> Tensor:
-        """Predict `[B, chunk_size, action_dim]` via Contact-Switch Action-Chunk Head + Subspace MPC."""
+        """Predict `[B, chunk_size, action_dim]` (advancing online `belief_filter` state when enabled)."""
         was_training = self.training
         self.eval()
         try:
@@ -1086,9 +1673,19 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 self.train(True)
 
     def _predict_action_chunk_eval(self, batch: dict[str, Tensor]) -> Tensor:
-        z_curr, _ = self.encoder(batch)
-        z_world = self.project_to_world_subspace(z_curr)
-        chunk_in = self._compose_chunk_head_input(z_world, batch)
+        z_curr, _, cam_latents, cam_gates = self.encoder.encode_with_cameras(batch)
+        z_vel: Tensor | None = None
+        if self.belief_filter is not None and cam_latents is not None and cam_gates is not None:
+            u_w_opt = self._active_world_basis_or_none(z_curr.device, z_curr.dtype)
+            z_world, z_vel, _ = self.belief_filter.step(
+                cam_latents,
+                cam_gates,
+                predictor_fn=self.predictor,
+                world_basis=u_w_opt,
+            )
+        else:
+            z_world = self.project_to_world_subspace(z_curr)
+        chunk_in = self._compose_chunk_head_input(z_world, batch, z_vel=z_vel)
         flow_branches: Tensor | None = None
         if self.flow_chunk_head is not None:
             base_chunk, flow_branches = self.flow_chunk_head.sample_branches_and_best(
@@ -1201,4 +1798,18 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         if len(self._action_queue) == 0:
             actions = self.predict_action_chunk(batch, **kwargs)[:, : self.config.n_action_steps]
             self._action_queue.extend(actions.transpose(0, 1))
-        return self._action_queue.popleft()
+        elif self.belief_filter is not None:
+            # Propagate 1-step causal U_world belief & velocity on intermediate queued steps too!
+            z_c, _, cam_lat, cam_g = self.encoder.encode_with_cameras(batch)
+            if cam_lat is not None and cam_g is not None:
+                u_w_opt = self._active_world_basis_or_none(z_c.device, z_c.dtype)
+                self.belief_filter.step(
+                    cam_lat,
+                    cam_g,
+                    predictor_fn=self.predictor,
+                    world_basis=u_w_opt,
+                )
+        act_out = self._action_queue.popleft()
+        if self.belief_filter is not None:
+            self.belief_filter.record_action(act_out)
+        return act_out

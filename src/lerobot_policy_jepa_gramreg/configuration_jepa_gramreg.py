@@ -77,11 +77,20 @@ class JEPAGramRegConfig(PreTrainedConfig):
     flow_max_branches: int = 16
     flow_inference_noise_scale: float = 0.45
 
+    # Multi-camera occlusion-persistent Kalman belief & causal velocity filtering (v0.3.0, Theorem 15)
+    use_belief_filter: bool = True
+    belief_include_velocity: bool = True
+    belief_init_prior_precision: float = 1.2
+    belief_init_camera_precision: float = 2.5
+    belief_velocity_ema_beta: float = 0.35
+    belief_camera_dropout_prob: float = 0.25
+
     # Multi-term training weights
     action_chunk_coeff: float = 1.0
     jepa_pred_coeff: float = 0.45
     idm_coeff: float = 0.60
     gramreg_coeff: float = 1.10
+    belief_loss_coeff: float = 0.45
 
     # Online Contact-Switch Subspace MPC refinement during predict_action_chunk
     use_contact_switch_mpc: bool = True
@@ -125,6 +134,22 @@ class JEPAGramRegConfig(PreTrainedConfig):
         if not (math.isfinite(self.min_contact_event_fraction) and 0.0 <= self.min_contact_event_fraction < 1.0):
             raise ValueError(
                 f"min_contact_event_fraction must be finite in [0.0, 1.0), got {self.min_contact_event_fraction!r}."
+            )
+        if not (math.isfinite(self.belief_init_prior_precision) and self.belief_init_prior_precision > 0.0):
+            raise ValueError(
+                f"belief_init_prior_precision must be finite and > 0, got {self.belief_init_prior_precision!r}."
+            )
+        if not (math.isfinite(self.belief_init_camera_precision) and self.belief_init_camera_precision > 0.0):
+            raise ValueError(
+                f"belief_init_camera_precision must be finite and > 0, got {self.belief_init_camera_precision!r}."
+            )
+        if not (math.isfinite(self.belief_velocity_ema_beta) and 0.0 <= self.belief_velocity_ema_beta < 1.0):
+            raise ValueError(
+                f"belief_velocity_ema_beta must lie in [0.0, 1.0), got {self.belief_velocity_ema_beta!r}."
+            )
+        if not (math.isfinite(self.belief_camera_dropout_prob) and 0.0 <= self.belief_camera_dropout_prob < 1.0):
+            raise ValueError(
+                f"belief_camera_dropout_prob must lie in [0.0, 1.0), got {self.belief_camera_dropout_prob!r}."
             )
         if self.n_obs_steps != 1:
             raise ValueError(
