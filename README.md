@@ -1,6 +1,6 @@
 # lerobot_policy_jepa_gramreg
 
-Third-party Hugging Face `LeRobot` `v0.7+` policy plugin (`v0.3.0`) implementing Contact-Transitive and Controllability-Gramian JEPA world-model control (`CTC-JEPA`, `KalmanMinimalGramReg`, `Balanced-GramReg`, and unified zero-contact `gramreg_mode="auto"`), precision-gated multi-camera occlusion belief filtering and object permanence in `U_world` (`use_belief_filter=True`, `KalmanWorldBeliefFilter`, Lean 4.36.0 Theorem 15), `U_world`-conditioned Flow-Matching action-chunk generation (`chunk_head_type="flow_matching"`), and optional `H-JEPA` multi-horizon subgoal steering (`attach_hierarchical_planner`).
+Third-party Hugging Face `LeRobot` `v0.7+` policy plugin (`v0.4.0`) implementing Contact-Transitive and Controllability-Gramian JEPA world-model control (`CTC-JEPA`, `KalmanMinimalGramReg`, `Balanced-GramReg`, and unified zero-contact `gramreg_mode="auto"`), complementary 3D stereo observability and directional anisotropic multi-camera occlusion belief filtering in `U_world` (`stereo_complementary_dims`, `belief_anisotropic_precision=True`, `LocalRetinaContrastNorm`, `KalmanWorldBeliefFilter`, Lean 4.36.0 Theorems 15 and 16), `U_world`-conditioned Flow-Matching action-chunk generation (`chunk_head_type="flow_matching"`), and optional `H-JEPA` multi-horizon subgoal steering (`attach_hierarchical_planner`).
 
 Once installed in your Python environment, `LeRobot` discovers `jepa_gramreg` automatically through `register_third_party_plugins()`. You can train and evaluate it with `lerobot-train` and `lerobot-eval` without modifying `LeRobot` source code.
 
@@ -14,6 +14,15 @@ Standard visual world models force every latent feature dimension to carry equal
 2. **Unified `gramreg_mode="auto"` Contact-Transitive and zero-contact Controllability-Gramian shaping.** Separates the latent space into directly motor-actuated robot coordinates `U_ctrl`, passive objects moved during physical collisions `U_ctc`, and uncontrollable background clutter `ker W_H`, while pruning holonomic ego-reflections under Lean 4.36.0 Theorem 13 and dropping passive rank to `0` automatically on contact-free flight (`min_contact_event_fraction=0.015`). Straight-through projector gradient isolation and `safetensors`-persisted `subspace_lock_steps` hold the converged coordinate frame stationary across late-stage policy decay, checkpoint resume, and transparent `v0.1.0` deterministic checkpoint migration.
 3. **`U_world`-conditioned Flow-Matching action chunks and `H-JEPA` detour subgoals (`v0.2.0`).** Replaces symmetric left/right L1 flank averaging with `_SubspaceFlowActionChunkHead` (`chunk_head_type="flow_matching"`), integrating persisted antipodal Heun ODE branches conditioned strictly on `z @ P_world` and selecting the stationary fixed-point velocity mode (`0.00e+00` `from_pretrained` reload delta), with homotopy-local elite averaging and optional `attach_hierarchical_planner` (`jepa-gramreg v1.2.0`, Lean Theorem 14) for non-convex barrier detours.
 4. **Multi-camera occlusion belief filtering and object permanence (`v0.3.0`, Lean Theorem 15).** Standard multi-camera policies concatenate unweighted camera features `[feat_up, feat_side]`. When an overhead webcam blacks out, drops frames, or gets occluded by the robot's forearm, half the concatenated vector jumps out-of-distribution and corrupts predicted actions; additionally, feeding `[h_up, h_side]` directly into variance-equalizing regularizers whitens small `2%` inter-camera shading differences up to unit variance. Setting `use_belief_filter=True` equips each camera with a dedicated `SpatialSoftmax` stem, anchors `GramReg` on the primary canonical view (`U_world`), filters auxiliary views through 2D-keypoint group Contact-Transitive unmixing (`aux_cam_proj`) and projective homography alignment (`cam_heads`), sets dead or blacked-out camera gates to exact `0.0` (`compute_spatial_softmax_precision`), and fuses active views with the causal 1-step `U_world` dynamics prior via `KalmanWorldBeliefFilter` so the robot coasts smoothly across single-camera and brief dual-camera blackouts.
+5. **Complementary 3D stereo observability, directional `[C, D]` anisotropic precision, and `7x7` retina contrast normalization (`v0.4.0`, Lean Theorem 16).** Slaving auxiliary cameras strictly to predict Camera 0's 2D subspace (`v0.3.0`) discards vertical elevation and pitch foreshortened along Camera 0's optical axis. In `v0.4.0`, `LocalRetinaContrastNorm` (`local_contrast_norm=True`) cancels smooth `7x7` room illumination gradients before keypoint pooling, `infer_complementary_stereo_subspace` (`stereo_complementary_dims > 0`) augments Camera 0's subspace with orthogonal vertical control ($W_H$) and ego-holonomy-cleaned pre-contact target elevation ($O_H$) modes $U_{1 \setminus 0}$ from auxiliary cameras (with optional symmetric Camera-0 glare pruning `primary_clean_keypoint_filter=True`), and `KalmanWorldBeliefFilter(anisotropic_precision=True)` weights each camera directionally per latent axis so foreshortened views apply zero shrinkage bias on complementary 3D stereo coordinates.
+
+![Real Physical LeRobot SO-101 6-DoF Complementary 3D Stereo Benchmark (v0.4.0)](https://raw.githubusercontent.com/TPFLegionaire/lerobot_policy_jepa_gramreg/main/docs/assets/lerobot_v04_real_so101_stereo.png)
+
+![Real Physical SO-101 Complementary 3D Stereo Overhead Blackout Tracking (v0.4.0)](https://raw.githubusercontent.com/TPFLegionaire/lerobot_policy_jepa_gramreg/main/docs/assets/so101_v04_stereo_occlusion_tracking.gif)
+
+![3D MuJoCo 4.2.0 6-DoF Complementary Stereo Spatial Manipulation Benchmark (v0.4.0)](https://raw.githubusercontent.com/TPFLegionaire/lerobot_policy_jepa_gramreg/main/docs/assets/lerobot_v04_mujoco_3d_stereo.png)
+
+![3D MuJoCo 4.2.0 Complementary Stereo Overhead Blackout Rollout Comparison (v0.4.0)](https://raw.githubusercontent.com/TPFLegionaire/lerobot_policy_jepa_gramreg/main/docs/assets/mujoco_v04_3d_stereo_blackout_comparison.gif)
 
 ![Real Physical LeRobot SO-101 6-DoF Dual-Webcam Hardware Benchmark](https://raw.githubusercontent.com/TPFLegionaire/lerobot_policy_jepa_gramreg/main/docs/assets/lerobot_v03_real_so101_hardware.png)
 
@@ -34,6 +43,34 @@ Standard visual world models force every latent feature dimension to carry equal
 ## 5-seed RTX 3090 benchmark results
 
 All evaluations run across 5 seeds (`11, 23, 37, 53, 71`) on an NVIDIA GeForce RTX 3090 (`ddof=0` across `n=5` seeds).
+
+### 0. `v0.4.0` complementary 3D stereo on real physical `SO-101` 6-DoF dual-webcam hardware (`lerobot/svla_so101_pickplace`) and 3D `MuJoCo 4.2.0` 6-DoF spatial reach across 5 seeds: `11, 23, 37, 53, 71`
+
+**Benchmark 0A (Real physical `LeRobot` `SO-101` 6-DoF dual-webcam hardware dataset `lerobot/svla_so101_pickplace`, Theorem 16):**
+Evaluates pure dual-webcam visuomotor control (`40` train / `10` episode-disjoint held-out real episodes per seed across `11,939` AV1 frames, `latent_dim=20` on `v0.4.0` matching `v0.3.0`'s `14` primary dims + `6` complementary stereo slots, verified pretrained checkpoint `ManuelBoissiere/lerobot-jepa-gramreg-so101-v04` with `0.00e+00` `safetensors` reload delta):
+
+| Real `SO-101` hardware (`n=5` seeds: `11, 23, 37, 53, 71`) | Discovered rank | Clean dual-cam (`<8 deg` / MAE) | Room light + glare shift (`<8 deg` / MAE) | Overhead blackout (`<8 deg` / MAE) | Side blackout (`<8 deg` / MAE) | Dual blackout (`<8 deg` / MAE) | Blackout nuisance |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Official `LeRobot` `ACTPolicy` | N/A | **`88.07% +/- 3.33%`** (`4.41d`) | `25.14% +/- 7.66%` (`17.15d`) | `19.41% +/- 8.59%` (`16.08d`) | `11.15% +/- 4.64%` (`22.42d`) | `15.52% +/- 4.70%` (`20.48d`) | `100.00% +/- 0.00%` |
+| Official `LeRobot` `DiffusionPolicy` | N/A | `46.47% +/- 4.41%` (`9.44d`) | `35.81% +/- 4.80%` (`10.91d`) | `13.78% +/- 6.39%` (`18.32d`) | `21.28% +/- 7.30%` (`16.66d`) | `24.15% +/- 3.82%` (`16.25d`) | `94.02% +/- 7.41%` |
+| `JEPAGramRegPolicy v0.2.0` (`Concat`) | `6+8=14` | `75.75% +/- 3.55%` (`6.50d`) | `16.91% +/- 8.64%` (`25.70d`) | `15.55% +/- 2.52%` (`25.75d`) | `21.91% +/- 4.92%` (`24.82d`) | `15.21% +/- 7.39%` (`25.60d`) | `100.00% +/- 0.00%` |
+| `JEPAGramRegPolicy v0.3.0` (`Cam0 Belief`) | `[6+6..6+8]` | `68.08% +/- 3.31%` (`8.17d`) | `29.79% +/- 3.16%` (`20.41d`) | `39.13% +/- 5.82%` (`18.95d`) | `21.94% +/- 2.93%` (`23.47d`) | `27.23% +/- 4.06%` (`21.78d`) | `58.32% +/- 30.14%` |
+| **`JEPAGramRegPolicy v0.4.0` (`3D Stereo`)** | **`(6up+1..4side)+8ctc`** | `77.03% +/- 3.72%` (`6.40d`) | **`69.93% +/- 3.95%`** (`8.19d`) | **`56.48% +/- 3.52%`** (`12.50d`) | **`57.40% +/- 6.06%`** (`10.54d`) | **`65.06% +/- 2.93%`** (`9.24d`) | **`20.09% +/- 10.23%`** |
+
+`JEPAGramRegPolicy v0.4.0` eliminates `v0.3.0`'s clean-camera foreshortening loss (`+8.95` percentage points on Clean dual-webcam, `77.03%` vs `68.08%`), wins **`#1` in `< 8.0 deg` joint precision on all `5/5` seeds** across Room Lighting/Glare/Clutter Shift (`69.93%` vs `35.81%` `DiffusionPolicy`; non-blackout room-shift nuisance `15.24% +/- 9.14%` vs `DiffusionPolicy` `14.97% +/- 3.04%`, `v0.3.0` `83.24%`, `ACT`/`v0.2.0` `100.00%`), Overhead Webcam Blackout (`56.48%`, `#1` 5-seed mean MAE `12.50 deg`, strict lowest MAE on `4/5` seeds with Seed 11 `ACT` at `12.94 deg` vs `13.07 deg`), Side Webcam Blackout (`57.40%`, `10.54 deg` vs `21.94%` `v0.3.0`), and Simultaneous Dual-Webcam Blackout (`65.06%`, `9.24 deg` vs `27.23%` `v0.3.0`), and achieves **`#1` lowest 5-seed mean blackout latent nuisance** (`20.09% +/- 10.23%`, strict lowest on `4/5` seeds with Seed 37 `v0.3.0` at `33.24%` vs `35.09%`, vs `58.32%-100.00%` baselines). Methodological note: `v0.4.0` pairs `LocalRetinaContrastNorm` with unsupervised training-split stem warm-start white-balance `[0.62, 1.38]`, radial vignette, Gaussian glare dome, and upper-backdrop jitter plus `belief_include_velocity=True` (`belief_camera_dropout_prob=0.30` vs `False` and `0.35` on `v0.3.0`), while the downstream policy training loop (`wb_tr` in `[0.85, 1.15]`) is shared across all `JEPAGramRegPolicy` variants.
+
+**Benchmark 0B (Closed-loop 3D `MuJoCo 4.2.0` 6-DoF complementary stereo spatial reach, `Top XY` + `Side YZ`, `< 4.0 cm` 3D spherical docking):**
+Trained strictly on `96` Clean Lab 16-step 3D demonstrations (`1,536` transitions shared identically across all 5 policies, targets stratified across 4 vertical height bands `[3.8, 7.5, 12.5, 16.8] cm`, `primary_clean_keypoint_filter=True` on `v0.4.0` with `LocalRetinaContrastNorm` stem warm-start under `[0.65, 1.35]` white-balance + synthetic Gaussian glare dome jitter vs `[0.80, 1.20]` on non-retina stems), evaluated across `24` closed-loop 3D physics episodes per regime per seed:
+
+| Policy (`3D MuJoCo 4.2.0` 6-DoF stereo, `n=5` seeds) | Discovered rank | Clean 3D stereo (`<4cm` / Err) | Full 3D `RoboWild` (`<4cm` / Err) | Overhead blackout (`<4cm` / Err) | Side blackout (`<4cm` / Err) | Dual blackout (`<4cm` / Err) | Top-blackout nuisance |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Official `LeRobot` `ACTPolicy` | N/A | `10.83% +/- 12.25%` (`10.47cm`) | `2.50% +/- 3.33%` (`12.05cm`) | `0.00% +/- 0.00%` (`15.43cm`) | `1.67% +/- 3.33%` (`15.38cm`) | `1.67% +/- 3.33%` (`15.43cm`) | `100.00% +/- 0.00%` |
+| Official `LeRobot` `DiffusionPolicy` | N/A | `94.17% +/- 4.25%` (`1.49cm`) | `26.67% +/- 13.59%` (`7.84cm`) | `14.17% +/- 18.18%` (`10.45cm`) | `2.50% +/- 3.33%` (`10.94cm`) | `9.17% +/- 7.17%` (`9.51cm`) | `100.00% +/- 0.00%` |
+| `JEPAGramRegPolicy v0.2.0` (`Concat`) | `3+3..4` | **`96.67% +/- 4.86%`** (`1.41cm`) | `12.50% +/- 5.89%` (`7.77cm`) | `0.00% +/- 0.00%` (`16.73cm`) | `1.67% +/- 3.33%` (`13.07cm`) | `5.83% +/- 4.25%` (`10.61cm`) | `100.00% +/- 0.00%` |
+| `JEPAGramRegPolicy v0.3.0` (`Cam0 Belief`) | `[3+3..3+6]` | `17.50% +/- 8.50%` (`7.32cm`) | `2.50% +/- 5.00%` (`11.65cm`) | `5.00% +/- 4.86%` (`11.14cm`) | `2.50% +/- 3.33%` (`11.53cm`) | `3.33% +/- 3.12%` (`11.66cm`) | `53.75% +/- 12.66%` |
+| **`JEPAGramRegPolicy v0.4.0` (`3D Stereo`)** | **`(3..4top+2side)+2..3ctc`** | `85.00% +/- 30.00%` (`2.45cm`) | **`85.00% +/- 30.00%`** (`2.48cm`) | **`64.17% +/- 26.69%`** (`4.36cm`) | **`70.00% +/- 20.98%`** (`3.45cm`) | **`75.00% +/- 27.51%`** (`3.10cm`) | **`25.52% +/- 11.22%`** |
+
+`JEPAGramRegPolicy v0.4.0` auto-discovers `+2side` vertical stereo modes (`ee_z + tgt_z`) on all `5/5` seeds, lifts Clean 3D docking **`4.86x` over `v0.3.0`** (`85.00%`, hitting `100.00%` on `4/5` seeds `[100.0, 100.0, 25.0, 100.0, 100.0]` with Seed 37's unsupervised salience stem settling at `25.0%`), retains **`85.00%` (`100.00%` on `4/5` seeds) under Full 3D `RoboWild`** (`3.19x` `DiffusionPolicy` `26.67%`), and wins **`#1` on `5/5` seeds** across Overhead Blackout (`64.17%`, `4.36 cm`), Side Blackout (`70.00%` vs `1.67%-2.50%`), Simultaneous Dual-Camera Blackout (`75.00%` vs `1.67%-9.17%`), and Top-Blackout nuisance (`25.52%` vs `53.75%-100.00%`).
 
 ### 1. `v0.3.0` real physical `SO-101` 6-DoF robot hardware (`lerobot/svla_so101_pickplace`) and 3D `MuJoCo 4.2.0` dual-camera occlusion across 5 seeds: `11, 23, 37, 53, 71`
 
@@ -146,7 +183,25 @@ pip install -e ./jepa-gramreg
 pip install -e ./lerobot_policy_jepa_gramreg
 ```
 
-Note on reproducing the benchmark scripts: `benchmarks/lerobot_v03_real_so101_hardware_benchmarks.py`, `benchmarks/lerobot_v03_mujoco_dualcam_occlusion_benchmarks.py`, `benchmarks/lerobot_v02_act_diffusion_mujoco_benchmarks.py`, `benchmarks/lerobot_robowild_benchmarks.py`, and `benchmarks/swm_rocket_and_contact_switch_benchmarks.py` expect a sibling workspace checkout containing `jepa-gramreg`, `upstream/stable-pretraining` (Branch 1B), and `upstream/lerobot` (plus `diffusers`, `opencv-python`, and `mujoco` for `DiffusionPolicy`, AV1 hardware video decoding, and 3D `MuJoCo`). The core `lerobot_policy_jepa_gramreg` package itself only requires `torch`, `jepa-gramreg>=1.3.0`, and `lerobot>=0.7.0`.
+Note on reproducing the benchmark scripts: `benchmarks/lerobot_v03_real_so101_hardware_benchmarks.py`, `benchmarks/lerobot_v03_mujoco_dualcam_occlusion_benchmarks.py`, `benchmarks/lerobot_v02_act_diffusion_mujoco_benchmarks.py`, `benchmarks/lerobot_robowild_benchmarks.py`, and `benchmarks/swm_rocket_and_contact_switch_benchmarks.py` expect a sibling workspace checkout containing `jepa-gramreg`, `upstream/stable-pretraining` (Branch 1B), and `upstream/lerobot` (plus `diffusers`, `opencv-python`, and `mujoco` for `DiffusionPolicy`, AV1 hardware video decoding, and 3D `MuJoCo`). The core `lerobot_policy_jepa_gramreg` package itself only requires `torch`, `jepa-gramreg>=1.4.0`, and `lerobot>=0.7.0`.
+
+## Pretrained physical `SO-101` checkpoint and live USB-webcam dropout tester
+
+Physical `SO-101` (`so100_follower`) owners can test real-time 6-DoF motor readout stability under live or simulated USB webcam blackouts (`tau_cam = 0.00`) in one command via the packaged CLI (`lerobot-jepa-so101-webcam-demo` or `python -m lerobot_policy_jepa_gramreg.scripts.run_so101_live_usb_webcam_dropout_demo`):
+
+```bash
+# 1. Deterministic offline blackout and NaN-frame invariance self-test (no OpenCV or physical USB webcams required)
+python -m lerobot_policy_jepa_gramreg.scripts.run_so101_live_usb_webcam_dropout_demo \
+  --checkpoint ManuelBoissiere/lerobot-jepa-gramreg-so101-v04 \
+  --self-test
+
+# 2. Live dual USB webcams on desk (requires opencv-python; simulates overhead blackout after frame 40)
+python -m lerobot_policy_jepa_gramreg.scripts.run_so101_live_usb_webcam_dropout_demo \
+  --checkpoint ManuelBoissiere/lerobot-jepa-gramreg-so101-v04 \
+  --usb-cams 0 1 \
+  --steps 120 \
+  --simulate-up-blackout-after 40
+```
 
 ## Command-line usage with LeRobot
 

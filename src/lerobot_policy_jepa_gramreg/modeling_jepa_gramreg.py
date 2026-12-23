@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 from typing import Any, ClassVar
+import warnings
 
 import torch
 import torch.distributed as dist
@@ -19,8 +20,10 @@ from torch import Tensor
 from jepa_gramreg.atlas import GatedResidualPredictor
 from jepa_gramreg.belief import (
     KalmanWorldBeliefFilter,
+    LocalRetinaContrastNorm,
     compute_camera_image_gate,
     compute_spatial_softmax_precision,
+    infer_complementary_stereo_subspace,
 )
 from jepa_gramreg.gramreg import (
     ContactTransitiveGramReg,
@@ -41,12 +44,22 @@ from lerobot_policy_jepa_gramreg.configuration_jepa_gramreg import JEPAGramRegCo
 class _SpotlightConvTokenBackbone(nn.Module):
     """Spatially local DrQ/ViT-style convolutional patch-token extractor (zero cross-frame or global-image norm leakage)."""
 
-    def __init__(self, in_channels: int = 3, token_dim: int = 96) -> None:
+    def __init__(
+        self,
+        in_channels: int = 3,
+        token_dim: int = 96,
+        *,
+        local_contrast_norm: bool = False,
+    ) -> None:
         super().__init__()
         self.token_dim = int(token_dim)
         self.grid_hw = (32, 32)
+        self.retina_norm: LocalRetinaContrastNorm | None = (
+            LocalRetinaContrastNorm(in_channels=in_channels) if local_contrast_norm else None
+        )
+        stem_in = self.retina_norm.out_channels if self.retina_norm is not None else int(in_channels)
         self.stem = nn.Sequential(
-            nn.Conv2d(in_channels, 32, kernel_size=3, stride=2, padding=1),
+            nn.Conv2d(stem_in, 32, kernel_size=3, stride=2, padding=1),
             nn.SiLU(),
             nn.Conv2d(32, 64, kernel_size=3, stride=1, padding=1),
             nn.SiLU(),
@@ -55,7 +68,8 @@ class _SpotlightConvTokenBackbone(nn.Module):
         )
 
     def forward(self, img: Tensor) -> Tensor:
-        feat = self.stem(img)
+        x = self.retina_norm(img) if self.retina_norm is not None else img
+        feat = self.stem(x)
         if feat.shape[-2:] != self.grid_hw:
             feat = F.adaptive_avg_pool2d(feat, self.grid_hw)
         return feat.flatten(2).transpose(1, 2).contiguous()  # [B, 1024, C_tok]
@@ -117,7 +131,11 @@ class _SpotlightMultimodalEncoder(nn.Module):
                 tok_dim = 96
                 self.cam_conv_backbones = nn.ModuleList(
                     [
-                        _SpotlightConvTokenBackbone(in_channels=int(config.image_features[k].shape[0]), token_dim=tok_dim)
+                        _SpotlightConvTokenBackbone(
+                            in_channels=int(config.image_features[k].shape[0]),
+                            token_dim=tok_dim,
+                            local_contrast_norm=bool(config.local_contrast_norm),
+                        )
                         for k in self.image_keys
                     ]
                 )
@@ -138,7 +156,11 @@ class _SpotlightMultimodalEncoder(nn.Module):
                 self.cam_token_filters = None
                 self.cam_value_filters = None
                 tok_dim = 96
-                self.conv_backbone = _SpotlightConvTokenBackbone(in_channels=in_ch, token_dim=tok_dim)
+                self.conv_backbone = _SpotlightConvTokenBackbone(
+                    in_channels=in_ch,
+                    token_dim=tok_dim,
+                    local_contrast_norm=bool(config.local_contrast_norm),
+                )
                 self.token_filter = nn.Sequential(nn.LayerNorm(tok_dim), nn.Linear(tok_dim, sp_ch))
                 self.value_filter = (
                     nn.Sequential(nn.LayerNorm(tok_dim), nn.Linear(tok_dim, val_dim))
@@ -181,8 +203,12 @@ class _SpotlightMultimodalEncoder(nn.Module):
             self.state_mlp = None
 
         self.pre_dim = pre_dim
-        self.projector = nn.Linear(pre_dim, config.latent_dim)
         n_aux = max(0, len(self.image_keys) - 1) if self.multi_cam_belief else 0
+        raw_comp = int(getattr(config, "stereo_complementary_dims", 0))
+        max_comp = min(raw_comp, int(config.latent_dim) // 3, max(0, int(config.latent_dim) - 4))
+        self.stereo_comp_dim = max_comp if (n_aux > 0 and max_comp > 0) else 0
+        self.primary_latent_dim = int(config.latent_dim) - self.stereo_comp_dim
+        self.projector = nn.Linear(pre_dim, self.primary_latent_dim)
         cam_hid = max(64, int(config.hidden_dim) // 2)
         self.cam_heads: nn.ModuleList | None = (
             nn.ModuleList(
@@ -191,7 +217,7 @@ class _SpotlightMultimodalEncoder(nn.Module):
                         nn.Linear(self.cam_feat_dim, cam_hid),
                         nn.LayerNorm(cam_hid),
                         nn.SiLU(),
-                        nn.Linear(cam_hid, config.latent_dim),
+                        nn.Linear(cam_hid, self.primary_latent_dim),
                     )
                     for _ in range(n_aux)
                 ]
@@ -199,12 +225,36 @@ class _SpotlightMultimodalEncoder(nn.Module):
             if n_aux > 0
             else None
         )
+        self._aux_stereo_slots: list[tuple[int, int]] = []
+        if bool(getattr(config, "primary_clean_keypoint_filter", False)) and self.multi_cam_belief and len(self.image_keys) >= 1:
+            self.register_buffer("prim_cam_proj", torch.eye(self.cam_feat_dim, dtype=torch.float32))
+            self.register_buffer("prim_cam_mean", torch.zeros((self.cam_feat_dim,), dtype=torch.float32))
         if n_aux > 0:
             eye_aux = torch.eye(self.cam_feat_dim, dtype=torch.float32).unsqueeze(0).repeat(n_aux, 1, 1)
             self.register_buffer("aux_cam_proj", eye_aux)
             self.register_buffer("aux_cam_mean", torch.zeros((n_aux, self.cam_feat_dim), dtype=torch.float32))
+            if self.stereo_comp_dim > 0:
+                for c_i in range(n_aux):
+                    s0 = (c_i * self.stereo_comp_dim) // n_aux
+                    s1 = ((c_i + 1) * self.stereo_comp_dim) // n_aux
+                    self._aux_stereo_slots.append((s0, s1))
+                self.register_buffer(
+                    "aux_stereo_basis",
+                    torch.zeros((n_aux, self.cam_feat_dim, self.stereo_comp_dim), dtype=torch.float32),
+                )
+                self.register_buffer(
+                    "aux_stereo_scale",
+                    torch.ones((n_aux, self.stereo_comp_dim), dtype=torch.float32),
+                )
+                self.register_buffer(
+                    "aux_stereo_active",
+                    torch.zeros((n_aux, self.stereo_comp_dim), dtype=torch.bool),
+                )
+        self._cached_prim_xy_curr: Tensor | None = None
+        self._cached_prim_xy_next: Tensor | None = None
         self._cached_aux_xy_curr: list[Tensor] | None = None
         self._cached_aux_xy_next: list[Tensor] | None = None
+        self.last_camera_gates: Tensor | None = None
 
     def _encode_single_camera_with_gate(self, img: Tensor, cam_idx: int = 0) -> tuple[Tensor, Tensor]:
         if img.ndim == 5:
@@ -318,21 +368,37 @@ class _SpotlightMultimodalEncoder(nn.Module):
             z = self.projector(h_pre)
             return z, h_pre, None, None
 
-        h_pre = parts[0] if self.multi_cam_belief else torch.cat(parts, dim=-1)
-        if self.multi_cam_belief and len(parts) > 1:
+        h_pre_raw = parts[0] if self.multi_cam_belief else torch.cat(parts, dim=-1)
+        if self.multi_cam_belief and (len(parts) > 1 or hasattr(self, "prim_cam_proj")):
             xy_d = min(self.cam_feat_dim, 2 * int(self.config.spatial_channels))
+            prim_xy = parts[0][:, :xy_d].detach()
             aux_xy = [p[:, :xy_d].detach() for p in parts[1:]]
             if key_prefix == "next." or time_index == 1:
+                self._cached_prim_xy_next = prim_xy
                 self._cached_aux_xy_next = aux_xy
             elif key_prefix == "" and time_index in (None, 0):
+                self._cached_prim_xy_curr = prim_xy
                 self._cached_aux_xy_curr = aux_xy
-        z = self.projector(h_pre)
+        if self.multi_cam_belief and hasattr(self, "prim_cam_proj"):
+            mu_p = self.prim_cam_mean.to(device=h_pre_raw.device, dtype=h_pre_raw.dtype).clone()
+            pr_p = self.prim_cam_proj.to(device=h_pre_raw.device, dtype=h_pre_raw.dtype).clone()
+            h_pre = (h_pre_raw - mu_p) @ pr_p + mu_p
+            if self.config.use_belief_filter:
+                h_pre = torch.where((gates[0] > 0.0).unsqueeze(-1), h_pre, torch.zeros_like(h_pre))
+        else:
+            h_pre = h_pre_raw
+        z_prim = self.projector(h_pre)
         if not self.config.use_belief_filter:
-            return z, h_pre, None, None
+            return z_prim, h_pre, None, None
 
         cam_gates = torch.stack(gates, dim=1)  # [B, C]
         if self.cam_heads is not None and self.multi_cam_belief:
             aux_zs: list[Tensor] = []
+            z_comp_sum = (
+                torch.zeros((z_prim.shape[0], self.stereo_comp_dim), device=z_prim.device, dtype=z_prim.dtype)
+                if self.stereo_comp_dim > 0
+                else None
+            )
             for c_i in range(len(parts) - 1):
                 p_aux = parts[c_i + 1]
                 mu_c = self.aux_cam_mean[c_i].to(device=p_aux.device, dtype=p_aux.dtype).clone()
@@ -340,11 +406,32 @@ class _SpotlightMultimodalEncoder(nn.Module):
                 p_clean = (p_aux - mu_c) @ pr_c + mu_c
                 g_mask = (gates[c_i + 1] > 0.0).unsqueeze(-1)
                 p_clean = torch.where(g_mask, p_clean, torch.zeros_like(p_clean))
-                aux_zs.append(self.cam_heads[c_i](p_clean))
-            cam_latents = torch.stack([z, *aux_zs], dim=1)  # [B, C, D]
+                z_aux_prim = self.cam_heads[c_i](p_clean)
+                if self.stereo_comp_dim > 0 and z_comp_sum is not None:
+                    b_st = self.aux_stereo_basis[c_i].to(device=p_aux.device, dtype=p_aux.dtype).clone()
+                    s_st = self.aux_stereo_scale[c_i].to(device=p_aux.device, dtype=p_aux.dtype).clamp_min(1.0e-3).clone()
+                    act_st = self.aux_stereo_active[c_i].to(device=p_aux.device).to(dtype=p_aux.dtype).unsqueeze(0)
+                    p_cent = torch.where(g_mask, p_clean - mu_c, torch.zeros_like(p_clean))
+                    z_c_comp = ((p_cent @ b_st) / s_st) * act_st
+                    z_comp_sum = z_comp_sum + z_c_comp
+                    aux_zs.append(torch.cat([z_aux_prim, z_c_comp], dim=-1))
+                else:
+                    aux_zs.append(z_aux_prim)
+            if self.stereo_comp_dim > 0 and z_comp_sum is not None:
+                cam0_z = torch.cat(
+                    [z_prim, torch.zeros((z_prim.shape[0], self.stereo_comp_dim), device=z_prim.device, dtype=z_prim.dtype)],
+                    dim=-1,
+                )
+                z = torch.cat([z_prim, z_comp_sum], dim=-1)
+                cam_latents = torch.stack([cam0_z, *aux_zs], dim=1)  # [B, C, D]
+            else:
+                z = z_prim
+                cam_latents = torch.stack([z_prim, *aux_zs], dim=1)  # [B, C, D]
         else:
-            # Single-camera (or DINOv2) case: unified projector maps h_pre -> z [B, D]
-            cam_latents = z.unsqueeze(1).expand(-1, len(parts), -1)
+            # Single-camera case: unified projector maps h_pre -> z [B, D]
+            z = z_prim
+            cam_latents = z_prim.unsqueeze(1).expand(-1, len(parts), -1)
+        self.last_camera_gates = cam_gates.detach() if cam_gates is not None else None
         return z, h_pre, cam_latents, cam_gates
 
     def forward(
@@ -586,6 +673,12 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             nn.Linear(config.hidden_dim, self.action_dim),
         )
         self.use_visual_belief = bool(config.use_belief_filter and len(self.encoder.image_keys) > 0)
+        init_obs_mask: Tensor | None = None
+        if self.use_visual_belief and (bool(config.belief_anisotropic_precision) or self.encoder.stereo_comp_dim > 0):
+            n_c = len(self.encoder.image_keys)
+            init_obs_mask = torch.ones((n_c, self.latent_dim), dtype=torch.float32)
+            if self.encoder.stereo_comp_dim > 0:
+                init_obs_mask[:, self.encoder.primary_latent_dim :] = 0.0
         self.belief_filter: KalmanWorldBeliefFilter | None = (
             KalmanWorldBeliefFilter(
                 latent_dim=self.latent_dim,
@@ -594,6 +687,8 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 init_camera_precision=config.belief_init_camera_precision,
                 velocity_ema_beta=config.belief_velocity_ema_beta,
                 learnable_precisions=True,
+                anisotropic_precision=bool(config.belief_anisotropic_precision),
+                camera_obs_mask=init_obs_mask,
             )
             if self.use_visual_belief
             else None
@@ -680,9 +775,10 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         self._last_ctc_rank = 0
         self._last_holo_pruned = 0
         self._rank_dip_streak = 0
-        self._aux_ctc_windows: list[tuple[Tensor, Tensor, Tensor] | None] = [
+        self._aux_ctc_windows: list[tuple[Tensor, Tensor, Tensor, Tensor, Tensor] | None] = [
             None for _ in range(max(0, len(self.encoder.image_keys) - 1) if self.encoder.multi_cam_belief else 0)
         ]
+        self._aux_stereo_obs_slots: set[int] = set()
         self._hierarchical_planner: Any | None = None
         self._action_queue: deque[Tensor] = deque([], maxlen=self.config.n_action_steps)
         self.reset()
@@ -723,7 +819,14 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                     revision=revision,
                 )
                 cfg_file = Path(dl)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                err_name = type(exc).__name__
+                if "NotFound" not in err_name and "404" not in str(exc):
+                    warnings.warn(
+                        f"Could not pre-fetch config.json from {pretrained_name_or_path!r} for legacy field migration "
+                        f"({err_name}: {exc}); delegating to PreTrainedPolicy.from_pretrained.",
+                        stacklevel=2,
+                    )
                 cfg_file = None
 
         if config is None and cfg_file is not None and cfg_file.is_file():
@@ -744,6 +847,14 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 loaded_cfg.gramreg_mode = "contact_transitive"
             if "use_belief_filter" not in raw_cfg:
                 loaded_cfg.use_belief_filter = False
+            if "local_contrast_norm" not in raw_cfg:
+                loaded_cfg.local_contrast_norm = False
+            if "belief_anisotropic_precision" not in raw_cfg:
+                loaded_cfg.belief_anisotropic_precision = False
+            if "stereo_complementary_dims" not in raw_cfg:
+                loaded_cfg.stereo_complementary_dims = 0
+            if "primary_clean_keypoint_filter" not in raw_cfg:
+                loaded_cfg.primary_clean_keypoint_filter = False
             config = loaded_cfg
         return super().from_pretrained(
             pretrained_name_or_path,
@@ -796,6 +907,80 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         u_w = self.world_basis.to(device=z.device, dtype=z.dtype)
         return (z @ u_w) @ u_w.T
 
+    def _active_stereo_comp_indices(self) -> list[int]:
+        if self.encoder.stereo_comp_dim > 0 and hasattr(self.encoder, "aux_stereo_active"):
+            act_any = self.encoder.aux_stereo_active.any(dim=0)
+            return [int(i) for i in torch.nonzero(act_any, as_tuple=False).reshape(-1).tolist()]
+        return []
+
+    def _active_stereo_comp_rank(self) -> int:
+        return len(self._active_stereo_comp_indices())
+
+    def _current_primary_dims(self) -> tuple[int, int]:
+        d_p = self.encoder.primary_latent_dim
+        if not bool(self.basis_initialized.item()):
+            return d_p, d_p
+        d_c_act = max(1, min(self.latent_dim, int(self.active_ctrl_dim.item())))
+        d_w_act = max(d_c_act, min(self.latent_dim, int(self.active_world_dim.item())))
+        d_c_p = max(1, min(d_p, int((self.ctrl_basis_full[:d_p, :d_c_act].norm(dim=0) > 0.5).sum().item())))
+        d_w_p = max(d_c_p, min(d_p, int((self.world_basis_full[:d_p, :d_w_act].norm(dim=0) > 0.5).sum().item())))
+        return d_c_p, d_w_p
+
+    @torch.no_grad()
+    def _compose_primary_and_stereo_bases(
+        self,
+        uc_prim: Tensor,
+        uw_prim: Tensor,
+        d_c_prim: int,
+        d_w_prim: int,
+    ) -> tuple[int, int]:
+        """Compose `[U_ctrl_0, U_stereo_ctrl | U_ctc_0, U_stereo_obs]` into `ctrl_basis_full` & `world_basis_full`."""
+        dev = self.ctrl_basis_full.device
+        d_p = self.encoder.primary_latent_dim
+        comp_indices = self._active_stereo_comp_indices()
+        obs_set = getattr(self, "_aux_stereo_obs_slots", set())
+        ctrl_comp = [j for j in comp_indices if j not in obs_set]
+        obs_comp = [j for j in comp_indices if j in obs_set]
+
+        d_ctc = max(0, int(d_w_prim) - int(d_c_prim))
+        d_c_tot = min(self.latent_dim, int(d_c_prim) + len(ctrl_comp))
+        take_ctc = min(d_ctc, max(0, self.latent_dim - d_c_tot))
+        take_obs = min(len(obs_comp), max(0, self.latent_dim - d_c_tot - take_ctc))
+        d_w_tot = min(self.latent_dim, d_c_tot + take_ctc + take_obs)
+
+        self.ctrl_basis_full.zero_()
+        self.ctrl_basis_full[:d_p, :d_c_prim].copy_(uc_prim[:, :d_c_prim].to(device=dev, dtype=torch.float32))
+        for k_idx, slot_j in enumerate(ctrl_comp):
+            if d_c_prim + k_idx < self.latent_dim:
+                self.ctrl_basis_full[d_p + slot_j, d_c_prim + k_idx] = 1.0
+        self.active_ctrl_dim.fill_(d_c_tot)
+
+        self.world_basis_full.zero_()
+        self.world_basis_full[:d_p, :d_c_prim].copy_(uw_prim[:, :d_c_prim].to(device=dev, dtype=torch.float32))
+        for k_idx, slot_j in enumerate(ctrl_comp):
+            if d_c_prim + k_idx < self.latent_dim:
+                self.world_basis_full[d_p + slot_j, d_c_prim + k_idx] = 1.0
+        if take_ctc > 0:
+            self.world_basis_full[:d_p, d_c_tot : d_c_tot + take_ctc].copy_(
+                uw_prim[:, d_c_prim : d_c_prim + take_ctc].to(device=dev, dtype=torch.float32)
+            )
+        base_obs_col = d_c_tot + take_ctc
+        for k_idx in range(take_obs):
+            slot_j = obs_comp[k_idx]
+            if base_obs_col + k_idx < self.latent_dim:
+                self.world_basis_full[d_p + slot_j, base_obs_col + k_idx] = 1.0
+        self.active_world_dim.fill_(d_w_tot)
+
+        if self.belief_filter is not None and self.encoder.stereo_comp_dim > 0 and hasattr(self.encoder, "aux_stereo_active"):
+            n_c = len(self.encoder.image_keys)
+            mask = torch.ones((n_c, self.latent_dim), device=dev, dtype=torch.float32)
+            mask[:, d_p:] = 0.0
+            act_m = self.encoder.aux_stereo_active.to(device=dev, dtype=torch.float32)
+            mask[1 : 1 + act_m.shape[0], d_p : d_p + act_m.shape[1]] = act_m
+            self.belief_filter.set_camera_obs_mask(mask)
+
+        return d_c_tot, d_w_tot
+
     @torch.no_grad()
     def _refresh_subspace_buffers(
         self,
@@ -805,29 +990,30 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
     ) -> tuple[int, int, int, int]:
         """Update `ctrl_basis_full` and `world_basis_full` with orthogonal Procrustes anchoring."""
         min_n = max(16, self.action_dim + 4)
+        d_prim = int(z_t.shape[1])
+        prev_c_prim, prev_w_prim = self._current_primary_dims()
+        prev_comp = self._active_stereo_comp_rank()
         if isinstance(self.gramreg, ContactTransitiveGramReg):
             if self.gramreg.last_latent_subspace is not None:
                 u_world_new, u_ctrl_new, ctc_d = self.gramreg.last_latent_subspace
-                d_c = max(1, min(self.latent_dim, int(ctc_d.controllable_rank)))
-                d_w = max(d_c, min(self.latent_dim, int(ctc_d.world_rank)))
+                d_c = max(1, min(d_prim, int(ctc_d.controllable_rank)))
+                d_w = max(d_c, min(d_prim, int(ctc_d.world_rank)))
                 self._last_ctc_rank = int(ctc_d.contact_transitive_rank)
                 self._last_holo_pruned = int(ctc_d.holonomic_shadow_pruned_rank)
             elif self.gramreg.last_diagnostics is not None:
                 # Pre-projector anchor mode (`h_t, h_next` passed): ContactTransitiveGramReg
-                # aligns `z` directly onto canonical basis columns `I[:, :d_ctrl]` and `I[:, d_ctrl:d_world]`.
+                # aligns `z_0` directly onto canonical basis columns `I[:, :d_ctrl]` and `I[:, d_ctrl:d_world]`.
                 diag_last = self.gramreg.last_diagnostics
-                d_c = max(1, min(self.latent_dim, int(diag_last.controllable_rank)))
-                d_w = max(d_c, min(self.latent_dim, int(diag_last.world_rank)))
+                d_c = max(1, min(d_prim, int(diag_last.controllable_rank)))
+                d_w = max(d_c, min(d_prim, int(diag_last.world_rank)))
                 if bool(self.basis_initialized.item()):
-                    prev_c = int(self.active_ctrl_dim.item())
-                    prev_w = int(self.active_world_dim.item())
-                    prev_p = max(0, prev_w - prev_c)
+                    prev_p = max(0, prev_w_prim - prev_c_prim)
                     cur_p = max(0, d_w - d_c)
                     if 0 < (prev_p - cur_p) <= 2:
                         self._rank_dip_streak += 1
                         if self._rank_dip_streak < 3:
                             # Guard against 1-2 step window flicker amputating discovered passive axes
-                            d_w = min(self.latent_dim, d_c + prev_p)
+                            d_w = min(d_prim, d_c + prev_p)
                         else:
                             # Persistent rank reduction (e.g. post-warmup convergence 5 -> 4): accept cur_p & trim anchor
                             if self.gramreg._prev_up_src is not None:
@@ -836,7 +1022,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                             self._rank_dip_streak = 0
                     else:
                         self._rank_dip_streak = 0
-                eye_d = torch.eye(self.latent_dim, device=self.ctrl_basis_full.device, dtype=torch.float32)
+                eye_d = torch.eye(d_prim, device=self.ctrl_basis_full.device, dtype=torch.float32)
                 u_ctrl_new = eye_d[:, :d_c]
                 u_world_new = eye_d[:, :d_w]
                 self._last_ctc_rank = max(0, d_w - d_c)
@@ -862,8 +1048,8 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                     ctc_quench_deadzone=True,
                     ctrl_quenched_var_floor=0.05,
                 )
-                d_c = max(1, min(self.latent_dim, int(ctc_d.controllable_rank)))
-                d_w = max(d_c, min(self.latent_dim, int(ctc_d.world_rank)))
+                d_c = max(1, min(d_prim, int(ctc_d.controllable_rank)))
+                d_w = max(d_c, min(d_prim, int(ctc_d.world_rank)))
                 self._last_ctc_rank = int(ctc_d.contact_transitive_rank)
                 self._last_holo_pruned = int(ctc_d.holonomic_shadow_pruned_rank)
         elif isinstance(self.gramreg, KalmanMinimalGramReg):
@@ -879,8 +1065,8 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 obs_quench_deadzone=True,
                 ctrl_quenched_var_floor=0.05,
             )
-            d_c = max(1, min(self.latent_dim, int(kd.controllable_rank)))
-            d_w = max(d_c, min(self.latent_dim, int(kd.minimal_task_rank)))
+            d_c = max(1, min(d_prim, int(kd.controllable_rank)))
+            d_w = max(d_c, min(d_prim, int(kd.minimal_task_rank)))
             self._last_ctc_rank = max(0, d_w - d_c)
             self._last_holo_pruned = 0
         else:
@@ -894,26 +1080,31 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 quenched_var_floor=0.05,
             )
             u_world_new = u_ctrl_new
-            d_c = max(1, min(self.latent_dim, int(cd.inferred_rank)))
+            d_c = max(1, min(d_prim, int(cd.inferred_rank)))
             d_w = d_c
             self._last_ctc_rank = 0
             self._last_holo_pruned = 0
 
         uc_f = u_ctrl_new[:, :d_c].to(device=self.ctrl_basis_full.device, dtype=torch.float32)
-        if bool(self.basis_initialized.item()) and int(self.active_ctrl_dim.item()) == d_c:
-            uc_f, _ = align_subspace_procrustes(uc_f, self.ctrl_basis_full[:, :d_c])
-        self.ctrl_basis_full.zero_()
-        self.ctrl_basis_full[:, :d_c].copy_(uc_f)
-        self.active_ctrl_dim.fill_(d_c)
+        if bool(self.basis_initialized.item()) and prev_c_prim == d_c:
+            uc_f, _ = align_subspace_procrustes(uc_f, self.ctrl_basis_full[:d_prim, :d_c])
 
         uw_f = u_world_new[:, :d_w].to(device=self.world_basis_full.device, dtype=torch.float32)
-        if bool(self.basis_initialized.item()) and int(self.active_world_dim.item()) == d_w:
-            uw_f, _ = align_subspace_procrustes(uw_f, self.world_basis_full[:, :d_w])
-        self.world_basis_full.zero_()
-        self.world_basis_full[:, :d_w].copy_(uw_f)
-        self.active_world_dim.fill_(d_w)
+        if bool(self.basis_initialized.item()) and prev_w_prim == d_w:
+            prev_ctc = max(0, prev_w_prim - prev_c_prim)
+            prev_uw = torch.cat(
+                [
+                    self.world_basis_full[:d_prim, :prev_c_prim],
+                    self.world_basis_full[:d_prim, prev_c_prim + prev_comp : prev_c_prim + prev_comp + prev_ctc],
+                ],
+                dim=1,
+            )
+            if prev_uw.shape == uw_f.shape:
+                uw_f, _ = align_subspace_procrustes(uw_f, prev_uw)
+
+        d_c_tot, d_w_tot = self._compose_primary_and_stereo_bases(uc_f, uw_f, d_c, d_w)
         self.basis_initialized.fill_(True)
-        return d_c, self._last_ctc_rank, d_w, self._last_holo_pruned
+        return d_c_tot, self._last_ctc_rank, d_w_tot, self._last_holo_pruned
 
     def _compose_chunk_head_input(
         self,
@@ -988,6 +1179,10 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             fr = batch["frame_index"].reshape(-1)
             valid = (ep[:-1] == ep[1:]) & ((fr[1:] - fr[:-1]) == 1)
             if int(valid.sum().item()) >= 12:
+                if self.encoder._cached_prim_xy_curr is not None:
+                    p_prim = self.encoder._cached_prim_xy_curr
+                    self.encoder._cached_prim_xy_curr = p_prim[:-1][valid]
+                    self.encoder._cached_prim_xy_next = p_prim[1:][valid]
                 if self.encoder._cached_aux_xy_curr is not None:
                     prev_aux = self.encoder._cached_aux_xy_curr
                     self.encoder._cached_aux_xy_curr = [x[:-1][valid] for x in prev_aux]
@@ -1043,8 +1238,16 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             self.prev_up_anchor,
             self.prev_up_cols,
         ]
+        if hasattr(self.encoder, "prim_cam_proj") and hasattr(self.encoder, "prim_cam_mean"):
+            sync_bufs.extend([self.encoder.prim_cam_proj, self.encoder.prim_cam_mean])
         if hasattr(self.encoder, "aux_cam_proj") and hasattr(self.encoder, "aux_cam_mean"):
             sync_bufs.extend([self.encoder.aux_cam_proj, self.encoder.aux_cam_mean])
+        if hasattr(self.encoder, "aux_stereo_basis"):
+            sync_bufs.extend(
+                [self.encoder.aux_stereo_basis, self.encoder.aux_stereo_scale, self.encoder.aux_stereo_active]
+            )
+        if self.belief_filter is not None and self.belief_filter.camera_obs_mask is not None:
+            sync_bufs.append(self.belief_filter.camera_obs_mask)
         for buf in sync_bufs:
             dist.broadcast(buf, src=0)
         d_c = int(self.active_ctrl_dim.item())
@@ -1060,46 +1263,85 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         force_refresh: bool = False,
         step_idx: int = 0,
     ) -> None:
-        """Prune holonomic shadows & moving clutter on auxiliary cameras (`c >= 1`) via Theorem 13 CTC unmixing."""
+        """Prune holonomic shadows & clutter on auxiliary cameras (`c >= 1`) and extract complementary 3D stereo modes."""
         if (
             not self.training
             or not self.encoder.multi_cam_belief
             or self.encoder.cam_heads is None
-            or not isinstance(self.gramreg, ContactTransitiveGramReg)
         ):
             return
+        prim0_raw = self.encoder._cached_prim_xy_curr
+        prim1_raw = self.encoder._cached_prim_xy_next
         aux0_list = self.encoder._cached_aux_xy_curr
         aux1_list = self.encoder._cached_aux_xy_next
         if aux0_list is None or aux1_list is None or len(aux0_list) != len(aux1_list):
             return
         if aux0_list[0].shape[0] != a_tr0.shape[0] or aux1_list[0].shape[0] != a_tr0.shape[0]:
             return
+        has_prim = (
+            prim0_raw is not None
+            and prim1_raw is not None
+            and prim0_raw.shape[0] == a_tr0.shape[0]
+            and prim1_raw.shape[0] == a_tr0.shape[0]
+        )
 
         win_cap = max(256, int(self.config.ctc_window_size))
+        stereo_updated = False
+        prev_comp_before = self._active_stereo_comp_rank()
         for c_i in range(len(aux0_list)):
             hc0 = aux0_list[c_i]
             hc1 = aux1_list[c_i]
+            hp0 = prim0_raw if has_prim and prim0_raw is not None else hc0
+            hp1 = prim1_raw if has_prim and prim1_raw is not None else hc1
             ac0 = a_tr0.detach()
             if row_mask is not None and row_mask.shape[0] == hc0.shape[0]:
                 hc0, ac0, hc1 = hc0[row_mask], ac0[row_mask], hc1[row_mask]
+                hp0, hp1 = hp0[row_mask], hp1[row_mask]
             if hc0.shape[0] < 12:
                 continue
             prev_w = self._aux_ctc_windows[c_i]
             if prev_w is None:
-                w0, wa, w1 = hc0, ac0, hc1
+                wp0, w0, wa, wp1, w1 = hp0, hc0, ac0, hp1, hc1
             else:
-                w0 = torch.cat([prev_w[0], hc0], dim=0)[-win_cap:]
-                wa = torch.cat([prev_w[1], ac0], dim=0)[-win_cap:]
-                w1 = torch.cat([prev_w[2], hc1], dim=0)[-win_cap:]
-            self._aux_ctc_windows[c_i] = (w0, wa, w1)
+                wp0 = torch.cat([prev_w[0], hp0], dim=0)[-win_cap:]
+                w0 = torch.cat([prev_w[1], hc0], dim=0)[-win_cap:]
+                wa = torch.cat([prev_w[2], ac0], dim=0)[-win_cap:]
+                wp1 = torch.cat([prev_w[3], hp1], dim=0)[-win_cap:]
+                w1 = torch.cat([prev_w[4], hc1], dim=0)[-win_cap:]
+            self._aux_ctc_windows[c_i] = (wp0, w0, wa, wp1, w1)
 
             xy_d = int(w0.shape[1])
-            min_need = max(128, 4 * xy_d)
+            min_need = max(64, 3 * xy_d)
             if w0.shape[0] < min_need:
                 continue
-            if not force_refresh and (step_idx % 12 != 0):
+            if not force_refresh and (step_idx % 12 != 0) and step_idx not in (0, 4, 8):
                 continue
             sp_ch = int(self.config.spatial_channels)
+            lock_s = int(self.config.subspace_lock_steps)
+            prim_can_update = (
+                c_i == 0
+                and has_prim
+                and hasattr(self.encoder, "prim_cam_proj")
+                and not bool(self.proj_locked.item())
+                and not force_refresh
+                and (lock_s <= 0 or step_idx <= max(16, lock_s - 36))
+            )
+            if prim_can_update:
+                prim_stem_frozen = (
+                    self.encoder.cam_conv_backbones is not None
+                    and self.encoder.cam_token_filters is not None
+                    and len(self.encoder.cam_conv_backbones) >= 1
+                    and not any(p.requires_grad for p in self.encoder.cam_conv_backbones[0].parameters())
+                    and not any(p.requires_grad for p in self.encoder.cam_token_filters[0].parameters())
+                )
+                if self.encoder.dinov2 is None and xy_d == 2 * sp_ch and sp_ch >= 4 and prim_stem_frozen:
+                    proj_p0 = self._select_clean_spatial_keypoint_projector(wp0, wa, wp1, sp_ch=sp_ch)
+                    self.encoder.prim_cam_proj.copy_(
+                        torch.eye(self.encoder.cam_feat_dim, device=wp0.device, dtype=torch.float32)
+                    )
+                    self.encoder.prim_cam_proj[:xy_d, :xy_d].copy_(proj_p0)
+                    self.encoder.prim_cam_mean.zero_()
+                    self.encoder.prim_cam_mean[:xy_d].copy_(wp0.mean(dim=0))
             aux_stem_frozen = (
                 self.encoder.cam_conv_backbones is not None
                 and self.encoder.cam_token_filters is not None
@@ -1136,6 +1378,89 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                     self.encoder.aux_cam_mean[c_i].zero_()
                     self.encoder.aux_cam_mean[c_i, :xy_d].copy_(w0.mean(dim=0))
 
+            # Theorem 16: Extract orthogonal complementary 3D control modes U_{aux \ primary} on clean auxiliary features
+            if (
+                has_prim
+                and self.encoder.stereo_comp_dim > 0
+                and c_i < len(self.encoder._aux_stereo_slots)
+            ):
+                s0, s1 = self.encoder._aux_stereo_slots[c_i]
+                slot_cap = max(0, s1 - s0)
+                if slot_cap > 0:
+                    mu_xy = self.encoder.aux_cam_mean[c_i, :xy_d].to(device=w0.device, dtype=w0.dtype)
+                    pr_xy = self.encoder.aux_cam_proj[c_i, :xy_d, :xy_d].to(device=w0.device, dtype=w0.dtype)
+                    w0_clean = (w0 - mu_xy) @ pr_xy
+                    w1_clean = (w1 - mu_xy) @ pr_xy
+                    if hasattr(self.encoder, "prim_cam_proj"):
+                        mu_p_xy = self.encoder.prim_cam_mean[:xy_d].to(device=wp0.device, dtype=wp0.dtype)
+                        pr_p_xy = self.encoder.prim_cam_proj[:xy_d, :xy_d].to(device=wp0.device, dtype=wp0.dtype)
+                        wp0_in = (wp0 - mu_p_xy) @ pr_p_xy
+                        wp1_in = (wp1 - mu_p_xy) @ pr_p_xy
+                    else:
+                        wp0_in, wp1_in = wp0, wp1
+                    u_comp, sig_comp, comp_diag = infer_complementary_stereo_subspace(
+                        wp0_in,
+                        wp1_in,
+                        w0_clean,
+                        w1_clean,
+                        wa,
+                        max_complementary_dim=slot_cap,
+                        horizon=self.config.gramreg_horizon,
+                    )
+                    k_comp = min(slot_cap, int(u_comp.shape[1]))
+                    n_c_sub = min(k_comp, int(comp_diag.controllable_complementary_rank))
+                    prev_act_mask = self.encoder.aux_stereo_active[c_i, s0:s1]
+                    prev_k = int(prev_act_mask.sum().item())
+                    prev_obs_cnt = sum(1 for sl in range(s0, s0 + prev_k) if sl in self._aux_stereo_obs_slots)
+                    prev_c_cnt = prev_k - prev_obs_cnt
+                    for sl in range(s0, s1):
+                        self._aux_stereo_obs_slots.discard(sl)
+                    for sl in range(s0 + n_c_sub, s0 + k_comp):
+                        self._aux_stereo_obs_slots.add(sl)
+                    if k_comp > 0 and prev_k == k_comp:
+                        prev_u = self.encoder.aux_stereo_basis[c_i, :xy_d, s0 : s0 + k_comp].to(
+                            device=u_comp.device, dtype=u_comp.dtype
+                        )
+                        if float(prev_u.norm().item()) > 1.0e-5:
+                            if 0 < n_c_sub < k_comp and prev_c_cnt == n_c_sub:
+                                uc_al, _ = align_subspace_procrustes(u_comp[:, :n_c_sub], prev_u[:, :n_c_sub])
+                                uo_al, _ = align_subspace_procrustes(u_comp[:, n_c_sub:k_comp], prev_u[:, n_c_sub:k_comp])
+                                u_comp_al = torch.cat([uc_al, uo_al], dim=1)
+                            else:
+                                u_comp_al, _ = align_subspace_procrustes(u_comp[:, :k_comp], prev_u)
+                            # Recompute scale along aligned orthonormal columns
+                            y_al = w0_clean.to(dtype=torch.float32) @ u_comp_al.to(dtype=torch.float32)
+                            sig_comp = torch.sqrt(y_al.square().mean(dim=0) + 1.0e-6).clamp_min(1.0e-2)
+                            u_comp = u_comp_al
+                    self.encoder.aux_stereo_basis[c_i, :, s0:s1].zero_()
+                    self.encoder.aux_stereo_scale[c_i, s0:s1].fill_(1.0)
+                    self.encoder.aux_stereo_active[c_i, s0:s1].fill_(False)
+                    if k_comp > 0:
+                        self.encoder.aux_stereo_basis[c_i, :xy_d, s0 : s0 + k_comp].copy_(
+                            u_comp[:, :k_comp].to(device=self.encoder.aux_stereo_basis.device, dtype=torch.float32)
+                        )
+                        self.encoder.aux_stereo_scale[c_i, s0 : s0 + k_comp].copy_(
+                            sig_comp[:k_comp].to(device=self.encoder.aux_stereo_scale.device, dtype=torch.float32)
+                        )
+                        self.encoder.aux_stereo_active[c_i, s0 : s0 + k_comp].fill_(True)
+                    stereo_updated = True
+
+        if stereo_updated and bool(self.basis_initialized.item()):
+            d_p = self.encoder.primary_latent_dim
+            d_c_act = max(1, min(self.latent_dim, int(self.active_ctrl_dim.item())))
+            d_w_act = max(d_c_act, min(self.latent_dim, int(self.active_world_dim.item())))
+            c_mask = self.ctrl_basis_full[:d_p, :d_c_act].norm(dim=0) > 0.5
+            w_mask = self.world_basis_full[:d_p, :d_w_act].norm(dim=0) > 0.5
+            uc_p = self.ctrl_basis_full[:d_p, :d_c_act][:, c_mask].clone()
+            uw_p = self.world_basis_full[:d_p, :d_w_act][:, w_mask].clone()
+            if uc_p.shape[1] == 0:
+                uc_p = torch.eye(d_p, device=self.ctrl_basis_full.device, dtype=torch.float32)[:, :1]
+            if uw_p.shape[1] < uc_p.shape[1]:
+                uw_p = uc_p.clone()
+            d_c_p = int(uc_p.shape[1])
+            d_w_p = int(uw_p.shape[1])
+            self._compose_primary_and_stereo_bases(uc_p, uw_p, d_c_p, d_w_p)
+
     @torch.no_grad()
     def _select_clean_spatial_keypoint_projector(
         self,
@@ -1163,18 +1488,30 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             return torch.linalg.solve(gram, rhs)
 
         act_r2 = torch.zeros((sp_ch,), device=dev, dtype=torch.float32)
+        const_jac_r2 = torch.zeros((sp_ch,), device=dev, dtype=torch.float32)
+        pk_vars = torch.zeros((sp_ch,), device=dev, dtype=torch.float32)
+        xa_only = torch.cat([wa_f, ones], dim=1)
         for k in range(sp_ch):
             pk0 = torch.stack([w0_f[:, k], w0_f[:, sp_ch + k]], dim=1)
             yk = torch.stack([dh[:, k], dh[:, sp_ch + k]], dim=1)
+            pk_vars[k] = (pk0 - pk0.mean(dim=0, keepdim=True)).square().mean()
             x0 = torch.cat([pk0, ones], dim=1)
             xa = torch.cat([pk0, wa_f, ones], dim=1)
             r0 = yk - x0 @ _ridge_solve(x0, yk)
             ra = yk - xa @ _ridge_solve(xa, yk)
             act_r2[k] = (1.0 - ra.square().sum() / (r0.square().sum() + 1.0e-8)).clamp_min(0.0)
+            yk_c = yk - yk.mean(dim=0, keepdim=True)
+            ry_a = yk - xa_only @ _ridge_solve(xa_only, yk)
+            const_jac_r2[k] = (1.0 - ry_a.square().sum() / (yk_c.square().sum() + 1.0e-8)).clamp_min(0.0)
+
+        amp_factor = (pk_vars / pk_vars.amax().clamp_min(1.0e-6)).clamp_min(0.04).sqrt()
+        # Weight conditional responsiveness by constant-Jacobian kinematic straightness and spatial reach
+        # so full-workspace physical robot links outrank compressed curved specular reflections!
+        ctrl_score = act_r2 * (0.35 + 0.65 * const_jac_r2) * amp_factor
 
         mp_act = 6.0 * float(wa_f.shape[1]) / float(max(n_n, 1))
         ctrl_kps: list[int] = []
-        for k in torch.argsort(act_r2, descending=True).tolist():
+        for k in torch.argsort(ctrl_score, descending=True).tolist():
             if float(act_r2[k].item()) <= max(0.08, mp_act):
                 continue
             pk = torch.stack([w0_f[:, k], w0_f[:, sp_ch + k]], dim=1)
@@ -1191,7 +1528,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                     continue
             ctrl_kps.append(int(k))
         if not ctrl_kps:
-            ctrl_kps = [int(torch.argmax(act_r2).item())]
+            ctrl_kps = [int(torch.argmax(ctrl_score).item())]
 
         ctc_kps: list[int] = []
         max_ctc_kps = max(0, (int(self._last_ctc_rank) + 1) // 2)
@@ -1225,8 +1562,62 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 best_imp = max(c[1] for c in cands)
                 ctc_kps = [c[2] for c in cands if c[1] >= 0.55 * best_imp][:max_ctc_kps]
 
+        obs_kps: list[int] = []
+        allow_obs_kps = (
+            self.config.gramreg_mode == "kalman_minimal"
+            or (len(ctc_kps) == 0 and int(self._last_ctc_rank) == 0)
+            or self.encoder.stereo_comp_dim > 0
+        )
+        if allow_obs_kps:
+            c_all_o = torch.cat([torch.stack([w0_f[:, c], w0_f[:, sp_ch + c]], dim=1) for c in ctrl_kps], dim=1)
+            dc_all_o = torch.cat([torch.stack([dh[:, c], dh[:, sp_ch + c]], dim=1) for c in ctrl_kps], dim=1)
+            vel_basis_o = torch.cat([dc_all_o, c_all_o * dc_all_o, ones], dim=1)
+            poly_parts_o = [c_all_o, c_all_o.square()]
+            for i in range(c_all_o.shape[1]):
+                for j in range(i + 1, c_all_o.shape[1]):
+                    poly_parts_o.append(c_all_o[:, i : i + 1] * c_all_o[:, j : j + 1])
+            poly_co = torch.cat([*poly_parts_o, ones], dim=1)
+            wa_res = wa_f - poly_co @ _ridge_solve(poly_co, wa_f, reg=1.0e-3)
+            wa_res_c = wa_res - wa_res.mean(dim=0, keepdim=True)
+            wa_axis_ss = wa_res_c.square().sum(dim=0).clamp_min(1.0e-8)
+            # Per-action-axis 2-predictor F-test threshold: an oblique camera (e.g. side YZ) only observes
+            # vertical action axis a_z (1 of m_act axes), so evaluate max per-axis R^2 rather than diluting by 1/m_act!
+            obs_floor = max(0.14, 12.0 * 2.0 / float(max(n_n, 32)))
+            obs_cands: list[tuple[float, int]] = []
+            for k in range(sp_ch):
+                if k in ctrl_kps or k in ctc_kps:
+                    continue
+                pk0 = torch.stack([w0_f[:, k], w0_f[:, sp_ch + k]], dim=1)
+                pk1 = torch.stack([w1_f[:, k], w1_f[:, sp_ch + k]], dim=1)
+                yk_o = pk1 - pk0
+                pred_co = poly_co @ _ridge_solve(poly_co, pk0, reg=1.0e-3)
+                holo_pos_r2 = 1.0 - (pk0 - pred_co).square().sum() / ((pk0 - pk0.mean(dim=0)).square().sum() + 1.0e-8)
+                pred_vo = vel_basis_o @ _ridge_solve(vel_basis_o, yk_o, reg=1.0e-3)
+                holo_vel_r2 = 1.0 - (yk_o - pred_vo).square().sum() / ((yk_o - yk_o.mean(dim=0)).square().sum() + 1.0e-8)
+                # Reject co-moving holonomic shadows/glare (holo_vel_r2 > 0.20 or holo_pos_r2 > 0.85) while
+                # preserving static pre-contact targets that the arm approaches late in goal-directed demos!
+                if float(holo_pos_r2.item()) > 0.85 or float(holo_vel_r2.item()) > 0.20:
+                    continue
+                x_pk = torch.cat([pk0, ones], dim=1)
+                wa_hat = x_pk @ _ridge_solve(x_pk, wa_res_c, reg=1.0e-3)
+                axis_r2 = 1.0 - (wa_res_c - wa_hat).square().sum(dim=0) / wa_axis_ss
+                obs_r2 = float(axis_r2.amax().item())
+                pk0_c = pk0 - pk0.mean(dim=0, keepdim=True)
+                pk1_c = pk1 - pk1.mean(dim=0, keepdim=True)
+                persist_pk = float(
+                    (pk0_c * pk1_c).sum().clamp_min(0.0).square().item()
+                    / ((pk0_c.square().sum() * pk1_c.square().sum()).item() + 1.0e-8)
+                )
+                if obs_r2 > obs_floor and persist_pk > 0.35:
+                    obs_cands.append((obs_r2, int(k)))
+            if obs_cands:
+                obs_cands.sort(reverse=True)
+                best_obs = max(c[0] for c in obs_cands)
+                max_obs = max(2, int(self.config.stereo_complementary_dims))
+                obs_kps = [c[1] for c in obs_cands if c[0] >= 0.45 * best_obs][:max_obs]
+
         keep_mask = torch.zeros((2 * sp_ch,), device=dev, dtype=torch.float32)
-        for k in [*ctrl_kps, *ctc_kps]:
+        for k in [*ctrl_kps, *ctc_kps, *obs_kps]:
             keep_mask[k] = 1.0
             keep_mask[sp_ch + k] = 1.0
         return torch.diag(keep_mask)
@@ -1266,6 +1657,8 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         step_idx = int(self.train_step_count.item())
         if self.training:
             self.train_step_count.add_(1)
+        self.encoder._cached_prim_xy_curr = None
+        self.encoder._cached_prim_xy_next = None
         self.encoder._cached_aux_xy_curr = None
         self.encoder._cached_aux_xy_next = None
 
@@ -1286,14 +1679,20 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             batch, z_curr, h_curr, a_first
         )
 
+        d_prim = self.encoder.primary_latent_dim
         if has_real_next:
             # Route world-model / IDM gradients into upstream visual tokens while isolating the linear
             # projector W_proj strictly to GramReg once active (preventing IDM from re-injecting shadows).
             z_proj0_det = self.encoder.projector(h_tr0.detach())
             z_proj1_det = self.encoder.projector(h_tr1.detach())
             if z_tr0.shape[0] >= 12 and step_idx >= int(self.config.gramreg_warmup_steps):
-                z_wm0 = (z_tr0 - z_proj0_det) + z_proj0_det.detach()
-                z_wm1 = (z_tr1 - z_proj1_det) + z_proj1_det.detach()
+                z_wm0_prim = (z_tr0[:, :d_prim] - z_proj0_det) + z_proj0_det.detach()
+                z_wm1_prim = (z_tr1[:, :d_prim] - z_proj1_det) + z_proj1_det.detach()
+                if self.encoder.stereo_comp_dim > 0:
+                    z_wm0 = torch.cat([z_wm0_prim, z_tr0[:, d_prim:]], dim=-1)
+                    z_wm1 = torch.cat([z_wm1_prim, z_tr1[:, d_prim:]], dim=-1)
+                else:
+                    z_wm0, z_wm1 = z_wm0_prim, z_wm1_prim
             else:
                 z_wm0, z_wm1 = z_tr0, z_tr1
 
@@ -1450,9 +1849,9 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             loss_pred = 1.0e-2 * (z_step1 - z_curr.detach()).square().mean()
             if z_curr.shape[0] >= 12:
                 hk0, _ = self._gramreg_pre_features(h_curr, h_curr)
-                loss_gram = self.gramreg(z_curr, a_first, z_step1, h_t=hk0)
+                loss_gram = self.gramreg(z_curr[:, :d_prim], a_first, z_step1[:, :d_prim], h_t=hk0)
             else:
-                loss_gram = 1.0e-2 * z_curr.square().mean()
+                loss_gram = 1.0e-2 * z_curr[:, :d_prim].square().mean()
             ctrl_rk = int(self.active_ctrl_dim.item())
             ctc_rk = self._last_ctc_rank
             world_rk = int(self.active_world_dim.item())
@@ -1469,22 +1868,31 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             u_w_opt = self._active_world_basis_or_none(z_curr.device, z_curr.dtype)
             z_world_target = (z_world if bool(self.basis_initialized.item()) else z_curr).detach()
 
-            # 1. Align auxiliary camera heads (c >= 1) onto Camera 0's canonical U_world coordinates
-            #    without whitening inter-camera 3D shading/perspective residuals!
+            # 1. Align auxiliary camera heads (c >= 1) onto Camera 0's canonical primary U_world coordinates
+            #    while preserving Camera c's orthogonal complementary 3D stereo coordinates [d_prim:]!
             loss_cam_align = torch.zeros((), device=z_curr.device, dtype=z_curr.dtype)
             if self.encoder.cam_heads is not None and cam_latents_curr.shape[1] > 1:
                 n_aux = cam_latents_curr.shape[1] - 1
                 for c_i in range(1, cam_latents_curr.shape[1]):
-                    zc_w = self.project_to_world_subspace(cam_latents_curr[:, c_i])
+                    zc_w = self.project_to_world_subspace(cam_latents_curr[:, c_i])[:, :d_prim]
                     g_ci = (cam_gates_curr[:, c_i : c_i + 1] * (cam_gates_curr[:, 0:1] > 0.0).to(dtype=z_curr.dtype)).detach()
                     denom_ci = (g_ci.sum() * zc_w.shape[-1]).clamp_min(1.0)
-                    loss_cam_align = loss_cam_align + ((zc_w - z_world_target).square() * g_ci).sum() / denom_ci
+                    loss_cam_align = (
+                        loss_cam_align + ((zc_w - z_world_target[:, :d_prim]).square() * g_ci).sum() / denom_ci
+                    )
                 loss_cam_align = loss_cam_align / float(n_aux)
 
-            # Detach Camera 0 inside belief-calibration inputs because z_world_target = sg(P_world(z_0)):
-            # differentiating ||(1-b)*w_prior + b*z_0 - sg(z_0)||^2 w.r.t. z_0 would yield concave -b(1-b)*z_0!
+            # Detach Camera 0 and self-targeted complementary stereo slices [d_prim:] inside belief calibration:
+            # differentiating ||(1-b)*w_prior + b*z_target - sg(z_target)||^2 w.r.t. z_target causes concave blow-up!
             if cam_latents_curr.shape[1] > 1:
-                cam_lat_cal = torch.cat([cam_latents_curr[:, :1].detach(), cam_latents_curr[:, 1:]], dim=1)
+                if self.encoder.stereo_comp_dim > 0:
+                    aux_cal = torch.cat(
+                        [cam_latents_curr[:, 1:, :d_prim], cam_latents_curr[:, 1:, d_prim:].detach()],
+                        dim=-1,
+                    )
+                else:
+                    aux_cal = cam_latents_curr[:, 1:]
+                cam_lat_cal = torch.cat([cam_latents_curr[:, :1].detach(), aux_cal], dim=1)
             else:
                 cam_lat_cal = cam_latents_curr.detach()
 
@@ -1533,7 +1941,11 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 w_cal_eff = torch.where(valid_prev_col, w_cal_prior, w_cal_noprior) + 0.0 * torch.nan_to_num(
                     w_cal_prior, nan=0.0, posinf=0.0, neginf=0.0
                 )
-                loss_belief = F.mse_loss(w_cal_eff, z_world_target) + 2.5 * loss_cam_align
+                loss_belief = (
+                    F.mse_loss(w_cal_eff, z_world_target)
+                    + 0.35 * F.mse_loss(w_cal_noprior, z_world_target)
+                    + 2.5 * loss_cam_align
+                )
 
                 gates_head = (
                     self._sample_training_occlusion_gates(
@@ -1563,7 +1975,14 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                     _, _, cam_lat_next, cam_gates_next = self.encoder.encode_with_cameras(batch, key_prefix="next.")
                     assert cam_lat_next is not None and cam_gates_next is not None
                     if cam_lat_next.shape[1] > 1:
-                        cam_lat_next_cal = torch.cat([cam_lat_next[:, :1].detach(), cam_lat_next[:, 1:]], dim=1)
+                        if self.encoder.stereo_comp_dim > 0:
+                            aux_next_cal = torch.cat(
+                                [cam_lat_next[:, 1:, :d_prim], cam_lat_next[:, 1:, d_prim:].detach()],
+                                dim=-1,
+                            )
+                        else:
+                            aux_next_cal = cam_lat_next[:, 1:]
+                        cam_lat_next_cal = torch.cat([cam_lat_next[:, :1].detach(), aux_next_cal], dim=1)
                     else:
                         cam_lat_next_cal = cam_lat_next.detach()
                     w0_b, _, _ = self.belief_filter.fuse_single_step(
@@ -1656,6 +2075,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             "belief_loss": float(loss_belief.detach().item()),
             "controllable_rank": int(ctrl_rk),
             "contact_transitive_rank": int(ctc_rk),
+            "stereo_complementary_rank": int(self._active_stereo_comp_rank()),
             "world_rank": int(world_rk),
             "holonomic_shadow_pruned_rank": int(holo_rk),
         }

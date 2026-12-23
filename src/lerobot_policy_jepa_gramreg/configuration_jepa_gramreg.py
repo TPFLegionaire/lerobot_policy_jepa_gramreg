@@ -50,6 +50,7 @@ class JEPAGramRegConfig(PreTrainedConfig):
     spatial_channels: int = 12
     attended_value_dim: int = 8
     spotlight_temperature: float = 0.08
+    local_contrast_norm: bool = True
     latent_dim: int = 24
     hidden_dim: int = 192
     dropout: float = 0.05
@@ -77,9 +78,15 @@ class JEPAGramRegConfig(PreTrainedConfig):
     flow_max_branches: int = 16
     flow_inference_noise_scale: float = 0.45
 
-    # Multi-camera occlusion-persistent Kalman belief & causal velocity filtering (v0.3.0, Theorem 15)
+    # Multi-camera occlusion-persistent & complementary 3D stereo Kalman belief filtering (v0.3-v0.4, Theorems 15 & 16)
     use_belief_filter: bool = True
     belief_include_velocity: bool = True
+    belief_anisotropic_precision: bool = True
+    stereo_complementary_dims: int = 4
+    # Applies symmetric 2D SpatialSoftmax keypoint holonomy glare pruning (`prim_cam_proj`) to Camera 0
+    # when using frozen multi-camera `spotlight_conv` stems (`spatial_channels >= 4`; leaves `attended_value_dim`
+    # channels untouched and is a no-op for end-to-end trainable stems or `dinov2_vits14`).
+    primary_clean_keypoint_filter: bool = False
     belief_init_prior_precision: float = 1.2
     belief_init_camera_precision: float = 2.5
     belief_velocity_ema_beta: float = 0.35
@@ -150,6 +157,10 @@ class JEPAGramRegConfig(PreTrainedConfig):
         if not (math.isfinite(self.belief_camera_dropout_prob) and 0.0 <= self.belief_camera_dropout_prob < 1.0):
             raise ValueError(
                 f"belief_camera_dropout_prob must lie in [0.0, 1.0), got {self.belief_camera_dropout_prob!r}."
+            )
+        if int(self.stereo_complementary_dims) < 0:
+            raise ValueError(
+                f"stereo_complementary_dims must be >= 0, got {self.stereo_complementary_dims!r}."
             )
         if self.n_obs_steps != 1:
             raise ValueError(
