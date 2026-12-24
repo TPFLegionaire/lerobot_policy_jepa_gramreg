@@ -63,10 +63,28 @@ def _preprocess_bgr_to_tensor(cv2_mod: Any, bgr: np.ndarray, hw: int, device: to
     return torch.from_numpy(rgb).to(device=device, dtype=torch.float32).permute(2, 0, 1).unsqueeze(0) / 255.0
 
 
+def _build_obs_from_policy_features(
+    policy: JEPAGramRegPolicy,
+    cam_frames: list[torch.Tensor],
+    device: torch.device,
+) -> dict[str, torch.Tensor]:
+    cam_keys = list(policy.config.image_features.keys())
+    obs: dict[str, torch.Tensor] = {}
+    for idx_c, ck in enumerate(cam_keys):
+        obs[ck] = cam_frames[min(idx_c, len(cam_frames) - 1)]
+    if policy.config.robot_state_feature is not None:
+        st_shape = (1, *tuple(int(x) for x in policy.config.robot_state_feature.shape))
+        obs["observation.state"] = torch.zeros(st_shape, device=device, dtype=torch.float32)
+    return obs
+
+
 def run_self_test(policy: JEPAGramRegPolicy, act_mean: np.ndarray, act_std: np.ndarray, device: torch.device) -> None:
-    """Verify deterministic finite 6-DoF degree outputs across active, single-blackout, and dual-blackout frames."""
+    """Verify deterministic finite motor outputs across active, single-blackout, and all-camera blackout frames."""
     policy.eval()
     policy.reset()
+    cam_keys = list(policy.config.image_features.keys())
+    if not cam_keys:
+        raise ValueError("run_self_test requires a visual JEPAGramRegPolicy checkpoint with >= 1 image feature.")
     hw = int(next(iter(policy.config.image_features.values())).shape[-1])
 
     yy, xx = torch.meshgrid(
@@ -86,21 +104,23 @@ def run_self_test(policy: JEPAGramRegPolicy, act_mean: np.ndarray, act_std: np.n
         .unsqueeze(0)
         .clamp(0.0, 1.0)
     )
-    zero_state = torch.zeros((1, 1), device=device, dtype=torch.float32)
+
+    n_cams = len(cam_keys)
+    clean_frames = [up_clean if i == 0 else side_clean for i in range(n_cams)]
+    cam0_black = [torch.zeros_like(up_clean) if i == 0 else side_clean for i in range(n_cams)]
+    cam0_nan = [torch.full_like(up_clean, float("nan")) if i == 0 else side_clean for i in range(n_cams)]
+    aux_black = [up_clean if i == 0 else torch.zeros_like(side_clean) for i in range(n_cams)]
+    all_black = [torch.zeros_like(up_clean) for _ in range(n_cams)]
 
     phases = [
-        ("Both Webcams Active", up_clean, side_clean),
-        ("Overhead Webcam Blackout (0.0)", torch.zeros_like(up_clean), side_clean),
-        ("Overhead Webcam NaN Frame", torch.full_like(up_clean, float("nan")), side_clean),
-        ("Side Webcam Blackout (0.0)", up_clean, torch.zeros_like(side_clean)),
-        ("Simultaneous Dual Blackout", torch.zeros_like(up_clean), torch.zeros_like(side_clean)),
+        ("All Webcams Active", clean_frames),
+        ("Primary Webcam Blackout (0.0)", cam0_black),
+        ("Primary Webcam NaN Frame", cam0_nan),
+        ("Aux Webcam Blackout (0.0)", aux_black),
+        ("Simultaneous All-Cam Blackout", all_black),
     ]
-    for label, u_f, s_f in phases:
-        obs = {
-            "observation.images.up": u_f,
-            "observation.images.side": s_f,
-            "observation.state": zero_state,
-        }
+    for label, frames_p in phases:
+        obs = _build_obs_from_policy_features(policy, frames_p, device)
         with torch.no_grad():
             act_norm = policy.select_action(obs)[0].detach().cpu().numpy()
             gates = policy.encoder.last_camera_gates
@@ -108,23 +128,15 @@ def run_self_test(policy: JEPAGramRegPolicy, act_mean: np.ndarray, act_std: np.n
         assert np.isfinite(act_deg).all(), f"Non-finite action under {label}: {act_deg}"
         g_list = [round(float(x), 3) for x in gates[0].detach().cpu().tolist()] if gates is not None else []
         print(
-            f"[SELF-TEST] {label:30s} | gates={g_list} | 6-DoF cmd (deg) = [{', '.join(f'{v:6.2f}' for v in act_deg)}]",
+            f"[SELF-TEST] {label:30s} | gates={g_list} | cmd (deg) = [{', '.join(f'{v:6.2f}' for v in act_deg)}]",
             flush=True,
         )
 
-    # Verify Overhead Blackout (0.0) and Overhead NaN Frame produce identical commands when reset from same state
+    # Verify Primary Blackout (0.0) and Primary NaN Frame produce identical commands when reset from same state
     policy.reset()
-    a0 = policy.select_action(
-        {"observation.images.up": torch.zeros_like(up_clean), "observation.images.side": side_clean, "observation.state": zero_state}
-    )
+    a0 = policy.select_action(_build_obs_from_policy_features(policy, cam0_black, device))
     policy.reset()
-    a_nan = policy.select_action(
-        {
-            "observation.images.up": torch.full_like(up_clean, float("nan")),
-            "observation.images.side": side_clean,
-            "observation.state": zero_state,
-        }
-    )
+    a_nan = policy.select_action(_build_obs_from_policy_features(policy, cam0_nan, device))
     diff = float((a0 - a_nan).abs().max().item())
     assert diff < 1.0e-6, f"Expected exact zero-precision blackout==NaN invariance, got diff={diff}"
     print(f"[SELF-TEST PASSED] Zero-precision blackout/NaN invariance diff = {diff:.2e}", flush=True)
@@ -161,7 +173,7 @@ def run_live_usb_loop(
         )
 
     hw = int(next(iter(policy.config.image_features.values())).shape[-1])
-    zero_state = torch.zeros((1, 1), device=device, dtype=torch.float32)
+    n_cams = max(1, len(policy.config.image_features))
     policy.eval()
     policy.reset()
     dt_target = 1.0 / max(1.0, fps)
@@ -184,11 +196,8 @@ def run_live_usb_loop(
             if 0 <= simulate_up_blackout_after <= step_i:
                 u_t = torch.zeros_like(u_t)
 
-            obs = {
-                "observation.images.up": u_t,
-                "observation.images.side": s_t,
-                "observation.state": zero_state,
-            }
+            frames_live = [u_t if i == 0 else s_t for i in range(n_cams)]
+            obs = _build_obs_from_policy_features(policy, frames_live, device)
             with torch.no_grad():
                 act_norm = policy.select_action(obs)[0].detach().cpu().numpy()
                 gates = policy.encoder.last_camera_gates
@@ -218,12 +227,14 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=90)
     parser.add_argument("--fps", type=float, default=15.0)
     parser.add_argument("--simulate-up-blackout-after", type=int, default=30)
+    parser.add_argument("--task-index", type=int, default=0, help="Active task index for multi-task v0.5+ checkpoints.")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--self-test", action="store_true", help="Run deterministic offline dropout & NaN check.")
     args = parser.parse_args()
 
     dev = torch.device(args.device)
     policy = JEPAGramRegPolicy.from_pretrained(args.checkpoint).to(dev)
+    policy.set_task_index(int(args.task_index))
     act_dim = int(policy.config.action_feature.shape[0]) if policy.config.action_feature is not None else 6
     act_mean, act_std = _load_action_stats(args.checkpoint, action_dim=act_dim)
 

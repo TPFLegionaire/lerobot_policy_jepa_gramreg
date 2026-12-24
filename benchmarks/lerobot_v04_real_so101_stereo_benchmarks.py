@@ -291,6 +291,8 @@ def _export_verified_so101_hub_bundle(
     sample_obs: dict[str, torch.Tensor],
     seed: int,
     version_tag: str,
+    dataset_name: str = "lerobot/svla_so101_pickplace",
+    eval_dataset_name: str | None = None,
 ) -> float:
     """Save `safetensors` checkpoint + `action_stats.json`, reload via `from_pretrained`, and return max abs diff."""
     if bundle_dir.exists():
@@ -299,8 +301,8 @@ def _export_verified_so101_hub_bundle(
     policy.eval()
     policy.save_pretrained(bundle_dir)
 
-    stats_payload = {
-        "dataset": "lerobot/svla_so101_pickplace",
+    stats_payload: dict[str, Any] = {
+        "dataset": dataset_name,
         "robot_type": "so100_follower / SO-101 6-DoF physical follower arm",
         "action_units": "degrees",
         "chunk_size": int(policy.config.chunk_size),
@@ -312,6 +314,8 @@ def _export_verified_so101_hub_bundle(
         "action_mean_deg": [round(float(x), 6) for x in act_mean.reshape(-1).detach().cpu().tolist()],
         "action_std_deg": [round(float(x), 6) for x in act_std.reshape(-1).detach().cpu().tolist()],
     }
+    if eval_dataset_name is not None:
+        stats_payload["eval_dataset"] = eval_dataset_name
     (bundle_dir / "action_stats.json").write_text(json.dumps(stats_payload, indent=2), encoding="utf-8")
 
     with tempfile.TemporaryDirectory() as tmp_d:

@@ -31,6 +31,10 @@ from jepa_gramreg.gramreg import (
     SupplyCoupledBalancedGramReg,
 )
 from jepa_gramreg.integrations import DINOv2ControlAdapter, SpatialSoftmaxPool2d
+from jepa_gramreg.multitask import (
+    MultiTaskSharedActuatorGramReg,
+    infer_multitask_world_subspace,
+)
 from jepa_gramreg.subspace_flow import (
     align_subspace_procrustes,
     infer_contact_transitive_subspace,
@@ -693,8 +697,27 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             if self.use_visual_belief
             else None
         )
+        self.num_tasks = max(1, int(getattr(config, "num_tasks", 1)))
+        task_emb_dim = int(getattr(config, "task_embedding_dim", 16)) if self.num_tasks > 1 else 0
+        self.task_embedding: nn.Embedding | None = (
+            nn.Embedding(self.num_tasks, task_emb_dim) if task_emb_dim > 0 else None
+        )
+        self._active_task_index: int = 0
+        self._cached_tr_task_ids: Tensor | None = None
+
         vel_dim = self.latent_dim if (self.use_visual_belief and config.belief_include_velocity) else 0
-        chunk_cond_dim = self.latent_dim + vel_dim + (self.encoder.state_embed_dim if self.encoder.image_keys else 0)
+        base_z_dim = self.latent_dim + vel_dim
+        self.task_z_gate: nn.Linear | None = (
+            nn.Linear(task_emb_dim, base_z_dim) if task_emb_dim > 0 else None
+        )
+        if self.task_z_gate is not None:
+            nn.init.zeros_(self.task_z_gate.weight)
+            nn.init.zeros_(self.task_z_gate.bias)
+        chunk_cond_dim = (
+            base_z_dim
+            + (self.encoder.state_embed_dim if self.encoder.image_keys else 0)
+            + task_emb_dim
+        )
         if config.chunk_head_type == "flow_matching":
             self.flow_chunk_head: _SubspaceFlowActionChunkHead | None = _SubspaceFlowActionChunkHead(
                 cond_dim=chunk_cond_dim,
@@ -715,8 +738,30 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 dropout=config.dropout,
             )
 
-        if config.gramreg_mode in ("auto", "contact_transitive"):
-            self.gramreg: ContactTransitiveGramReg | KalmanMinimalGramReg | SupplyCoupledBalancedGramReg = (
+        use_mt_gramreg = (config.gramreg_mode == "multitask_sim2wild") or (
+            config.gramreg_mode == "auto" and self.num_tasks > 1
+        )
+        if use_mt_gramreg:
+            self.gramreg: (
+                MultiTaskSharedActuatorGramReg
+                | ContactTransitiveGramReg
+                | KalmanMinimalGramReg
+                | SupplyCoupledBalancedGramReg
+            ) = MultiTaskSharedActuatorGramReg(
+                horizon=config.gramreg_horizon,
+                temper_alpha=config.temper_alpha,
+                nullspace_weight=config.nullspace_weight,
+                ctrl_threshold_rel=config.ctrl_threshold_rel,
+                obs_mp_safety=config.obs_mp_safety,
+                fisher_wachter_safety=config.fisher_wachter_safety,
+                impulse_cca_safety=config.impulse_cca_safety,
+                min_contact_event_fraction=config.min_contact_event_fraction,
+                min_var_per_ctrl_dim=config.min_var_per_ctrl_dim,
+                supply_weight=0.0,
+                window_size=config.ctc_window_size,
+            )
+        elif config.gramreg_mode in ("auto", "contact_transitive"):
+            self.gramreg = (
                 ContactTransitiveGramReg(
                     horizon=config.gramreg_horizon,
                     temper_alpha=config.temper_alpha,
@@ -775,7 +820,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         self._last_ctc_rank = 0
         self._last_holo_pruned = 0
         self._rank_dip_streak = 0
-        self._aux_ctc_windows: list[tuple[Tensor, Tensor, Tensor, Tensor, Tensor] | None] = [
+        self._aux_ctc_windows: list[tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor] | None] = [
             None for _ in range(max(0, len(self.encoder.image_keys) - 1) if self.encoder.multi_cam_belief else 0)
         ]
         self._aux_stereo_obs_slots: set[int] = set()
@@ -855,6 +900,10 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 loaded_cfg.stereo_complementary_dims = 0
             if "primary_clean_keypoint_filter" not in raw_cfg:
                 loaded_cfg.primary_clean_keypoint_filter = False
+            if "num_tasks" not in raw_cfg:
+                loaded_cfg.num_tasks = 1
+            if "task_embedding_dim" not in raw_cfg:
+                loaded_cfg.task_embedding_dim = 16
             config = loaded_cfg
         return super().from_pretrained(
             pretrained_name_or_path,
@@ -876,6 +925,38 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
 
     def get_optim_params(self) -> list[nn.Parameter]:
         return [p for p in self.parameters() if p.requires_grad]
+
+    def set_task_index(self, task_index: int) -> None:
+        """Select active task intent `m in [0, num_tasks - 1]` for continuous multi-task rollouts (`Theorem 17.2`).
+
+        Flushes queued stale actions when switching tasks while preserving online `belief_filter` world tracking.
+        """
+        idx = int(task_index)
+        if idx < 0 or idx >= self.num_tasks:
+            raise ValueError(f"task_index={idx} out of range for num_tasks={self.num_tasks}.")
+        if idx != self._active_task_index:
+            self._active_task_index = idx
+            self._action_queue.clear()
+
+    def _extract_task_ids(self, batch: dict[str, Tensor], bsz: int, device: torch.device) -> Tensor:
+        if "task_index" in batch:
+            raw_t = batch["task_index"].reshape(-1).to(device=device, dtype=torch.long)
+            if raw_t.shape[0] == 1 and bsz > 1:
+                raw_t = raw_t.expand(bsz)
+            elif raw_t.shape[0] != bsz:
+                raise ValueError(f"batch['task_index'] length {int(raw_t.shape[0])} must match batch size {bsz}.")
+            if raw_t.numel() > 0 and bool(((raw_t < 0) | (raw_t >= self.num_tasks)).any().item()):
+                bad_vals = sorted({int(v) for v in raw_t.detach().cpu().tolist() if v < 0 or v >= self.num_tasks})
+                raise ValueError(
+                    f"batch['task_index'] values {bad_vals} out of range for num_tasks={self.num_tasks}."
+                )
+            if not self.training and raw_t.numel() > 0:
+                first_idx = int(raw_t[0].item())
+                if bool((raw_t == first_idx).all().item()) and first_idx != self._active_task_index:
+                    self._active_task_index = first_idx
+                    self._action_queue.clear()
+            return raw_t
+        return torch.full((bsz,), self._active_task_index, device=device, dtype=torch.long)
 
     def reset(self) -> None:
         """Clear cached action chunk queue and online belief filter state at episode start (`env.reset()`)."""
@@ -987,22 +1068,29 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         z_t: Tensor,
         a_0: Tensor,
         z_next: Tensor,
+        *,
+        task_ids: Tensor | None = None,
     ) -> tuple[int, int, int, int]:
         """Update `ctrl_basis_full` and `world_basis_full` with orthogonal Procrustes anchoring."""
         min_n = max(16, self.action_dim + 4)
         d_prim = int(z_t.shape[1])
         prev_c_prim, prev_w_prim = self._current_primary_dims()
         prev_comp = self._active_stereo_comp_rank()
-        if isinstance(self.gramreg, ContactTransitiveGramReg):
+        if isinstance(self.gramreg, (ContactTransitiveGramReg, MultiTaskSharedActuatorGramReg)):
             if self.gramreg.last_latent_subspace is not None:
                 u_world_new, u_ctrl_new, ctc_d = self.gramreg.last_latent_subspace
                 d_c = max(1, min(d_prim, int(ctc_d.controllable_rank)))
                 d_w = max(d_c, min(d_prim, int(ctc_d.world_rank)))
-                self._last_ctc_rank = int(ctc_d.contact_transitive_rank)
+                obj_rk = (
+                    int(ctc_d.union_object_rank)
+                    if hasattr(ctc_d, "union_object_rank")
+                    else int(ctc_d.contact_transitive_rank)
+                )
+                self._last_ctc_rank = obj_rk
                 self._last_holo_pruned = int(ctc_d.holonomic_shadow_pruned_rank)
             elif self.gramreg.last_diagnostics is not None:
-                # Pre-projector anchor mode (`h_t, h_next` passed): ContactTransitiveGramReg
-                # aligns `z_0` directly onto canonical basis columns `I[:, :d_ctrl]` and `I[:, d_ctrl:d_world]`.
+                # Pre-projector anchor mode (`h_t, h_next` passed): aligns `z_0` directly onto
+                # canonical basis columns `I[:, :d_ctrl]` and `I[:, d_ctrl:d_world]`.
                 diag_last = self.gramreg.last_diagnostics
                 d_c = max(1, min(d_prim, int(diag_last.controllable_rank)))
                 d_w = max(d_c, min(d_prim, int(diag_last.world_rank)))
@@ -1027,6 +1115,32 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 u_world_new = eye_d[:, :d_w]
                 self._last_ctc_rank = max(0, d_w - d_c)
                 self._last_holo_pruned = int(diag_last.holonomic_shadow_pruned_rank)
+            elif isinstance(self.gramreg, MultiTaskSharedActuatorGramReg):
+                z_w0, a_w0, z_w1, tid_w0 = self.gramreg.get_window_transitions(z_t, a_0, z_next, task_ids=task_ids)
+                if z_w0.shape[0] < min_n:
+                    return (
+                        int(self.active_ctrl_dim.item()),
+                        self._last_ctc_rank,
+                        int(self.active_world_dim.item()),
+                        self._last_holo_pruned,
+                    )
+                u_world_new, u_ctrl_new, _, mt_d = infer_multitask_world_subspace(
+                    z_w0,
+                    a_w0,
+                    z_w1,
+                    task_ids=tid_w0,
+                    horizon=self.config.gramreg_horizon,
+                    fisher_wachter_safety=self.config.fisher_wachter_safety,
+                    impulse_cca_safety=self.config.impulse_cca_safety,
+                    min_contact_event_fraction=self.config.min_contact_event_fraction,
+                    obs_mp_safety=self.config.obs_mp_safety,
+                    ctc_quench_deadzone=True,
+                    ctrl_quenched_var_floor=0.05,
+                )
+                d_c = max(1, min(d_prim, int(mt_d.controllable_rank)))
+                d_w = max(d_c, min(d_prim, int(mt_d.world_rank)))
+                self._last_ctc_rank = int(mt_d.union_object_rank)
+                self._last_holo_pruned = int(mt_d.holonomic_shadow_pruned_rank)
             else:
                 z_w0, a_w0, z_w1 = self.gramreg.get_window_transitions(z_t, a_0, z_next)
                 if z_w0.shape[0] < min_n:
@@ -1113,13 +1227,25 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         *,
         z_vel: Tensor | None = None,
     ) -> Tensor:
-        parts: list[Tensor] = [z_world]
+        z_parts: list[Tensor] = [z_world]
         if self.use_visual_belief and self.config.belief_include_velocity:
-            parts.append(z_vel if z_vel is not None else torch.zeros_like(z_world))
+            z_parts.append(z_vel if z_vel is not None else torch.zeros_like(z_world))
+        z_base = torch.cat(z_parts, dim=-1) if len(z_parts) > 1 else z_parts[0]
+
+        t_emb: Tensor | None = None
+        if self.task_embedding is not None:
+            tids = self._extract_task_ids(batch, z_world.shape[0], z_world.device)
+            t_emb = self.task_embedding(tids).to(dtype=z_world.dtype)
+            if self.task_z_gate is not None:
+                z_base = z_base * (2.0 * torch.sigmoid(self.task_z_gate(t_emb)))
+
+        parts: list[Tensor] = [z_base]
         if self.encoder.image_keys and self.encoder.state_embed_dim > 0:
             st_ctx = self.encoder.encode_state_context(batch)
             if st_ctx is not None:
                 parts.append(st_ctx)
+        if t_emb is not None:
+            parts.append(t_emb)
         return torch.cat(parts, dim=-1) if len(parts) > 1 else parts[0]
 
     def _active_world_basis_or_none(self, device: torch.device, dtype: torch.dtype) -> Tensor | None:
@@ -1162,6 +1288,9 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         a_first: Tensor,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, bool]:
         """Extract `(z_tr0, a_tr0, z_tr1, h_tr0, h_tr1, has_real_next)` from pairs, 5D windows, or contiguous rows."""
+        bsz = z_curr.shape[0]
+        tids_all = self._extract_task_ids(batch, bsz, z_curr.device)
+        self._cached_tr_task_ids = tids_all
         has_explicit_next = any(k.startswith("next.observation.") for k in batch)
         if has_explicit_next:
             z_next, h_next = self.encoder(batch, key_prefix="next.")
@@ -1173,12 +1302,14 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 z_t1, h_t1 = self.encoder(batch, time_index=1)
                 return z_t0, a_first, z_t1, h_t0, h_t1, True
 
-        bsz = z_curr.shape[0]
         if bsz >= 14 and "episode_index" in batch and "frame_index" in batch:
             ep = batch["episode_index"].reshape(-1)
             fr = batch["frame_index"].reshape(-1)
             valid = (ep[:-1] == ep[1:]) & ((fr[1:] - fr[:-1]) == 1)
+            if "task_index" in batch:
+                valid = valid & (tids_all[:-1] == tids_all[1:])
             if int(valid.sum().item()) >= 12:
+                self._cached_tr_task_ids = tids_all[:-1][valid]
                 if self.encoder._cached_prim_xy_curr is not None:
                     p_prim = self.encoder._cached_prim_xy_curr
                     self.encoder._cached_prim_xy_curr = p_prim[:-1][valid]
@@ -1260,6 +1391,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         a_tr0: Tensor,
         row_mask: Tensor | None,
         *,
+        task_ids: Tensor | None = None,
         force_refresh: bool = False,
         step_idx: int = 0,
     ) -> None:
@@ -1294,21 +1426,28 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             hp0 = prim0_raw if has_prim and prim0_raw is not None else hc0
             hp1 = prim1_raw if has_prim and prim1_raw is not None else hc1
             ac0 = a_tr0.detach()
+            tc0 = (
+                task_ids.detach().reshape(-1).to(device=hc0.device, dtype=torch.long)
+                if (task_ids is not None and int(task_ids.numel()) == hc0.shape[0])
+                else torch.zeros((hc0.shape[0],), device=hc0.device, dtype=torch.long)
+            )
             if row_mask is not None and row_mask.shape[0] == hc0.shape[0]:
                 hc0, ac0, hc1 = hc0[row_mask], ac0[row_mask], hc1[row_mask]
                 hp0, hp1 = hp0[row_mask], hp1[row_mask]
+                tc0 = tc0[row_mask]
             if hc0.shape[0] < 12:
                 continue
             prev_w = self._aux_ctc_windows[c_i]
             if prev_w is None:
-                wp0, w0, wa, wp1, w1 = hp0, hc0, ac0, hp1, hc1
+                wp0, w0, wa, wp1, w1, wtid = hp0, hc0, ac0, hp1, hc1, tc0
             else:
                 wp0 = torch.cat([prev_w[0], hp0], dim=0)[-win_cap:]
                 w0 = torch.cat([prev_w[1], hc0], dim=0)[-win_cap:]
                 wa = torch.cat([prev_w[2], ac0], dim=0)[-win_cap:]
                 wp1 = torch.cat([prev_w[3], hp1], dim=0)[-win_cap:]
                 w1 = torch.cat([prev_w[4], hc1], dim=0)[-win_cap:]
-            self._aux_ctc_windows[c_i] = (wp0, w0, wa, wp1, w1)
+                wtid = torch.cat([prev_w[5], tc0], dim=0)[-win_cap:]
+            self._aux_ctc_windows[c_i] = (wp0, w0, wa, wp1, w1, wtid)
 
             xy_d = int(w0.shape[1])
             min_need = max(64, 3 * xy_d)
@@ -1335,7 +1474,9 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                     and not any(p.requires_grad for p in self.encoder.cam_token_filters[0].parameters())
                 )
                 if self.encoder.dinov2 is None and xy_d == 2 * sp_ch and sp_ch >= 4 and prim_stem_frozen:
-                    proj_p0 = self._select_clean_spatial_keypoint_projector(wp0, wa, wp1, sp_ch=sp_ch)
+                    proj_p0 = self._select_clean_spatial_keypoint_projector(
+                        wp0, wa, wp1, sp_ch=sp_ch, task_ids=wtid
+                    )
                     self.encoder.prim_cam_proj.copy_(
                         torch.eye(self.encoder.cam_feat_dim, device=wp0.device, dtype=torch.float32)
                     )
@@ -1350,7 +1491,9 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 and not any(p.requires_grad for p in self.encoder.cam_token_filters[c_i + 1].parameters())
             )
             if self.encoder.dinov2 is None and xy_d == 2 * sp_ch and sp_ch >= 4 and aux_stem_frozen:
-                proj_mat = self._select_clean_spatial_keypoint_projector(w0, wa, w1, sp_ch=sp_ch)
+                proj_mat = self._select_clean_spatial_keypoint_projector(
+                    w0, wa, w1, sp_ch=sp_ch, task_ids=wtid
+                )
                 self.encoder.aux_cam_proj[c_i].copy_(
                     torch.eye(self.encoder.cam_feat_dim, device=w0.device, dtype=torch.float32)
                 )
@@ -1406,6 +1549,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                         wa,
                         max_complementary_dim=slot_cap,
                         horizon=self.config.gramreg_horizon,
+                        task_ids=wtid,
                     )
                     k_comp = min(slot_cap, int(u_comp.shape[1]))
                     n_c_sub = min(k_comp, int(comp_diag.controllable_complementary_rank))
@@ -1469,6 +1613,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         w1: Tensor,
         *,
         sp_ch: int,
+        task_ids: Tensor | None = None,
     ) -> Tensor:
         """Select non-holonomic actuated + contact-transitive 2D `(x_k, y_k)` keypoints on oblique cameras."""
         n_n = int(w0.shape[0])
@@ -1577,12 +1722,19 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 for j in range(i + 1, c_all_o.shape[1]):
                     poly_parts_o.append(c_all_o[:, i : i + 1] * c_all_o[:, j : j + 1])
             poly_co = torch.cat([*poly_parts_o, ones], dim=1)
-            wa_res = wa_f - poly_co @ _ridge_solve(poly_co, wa_f, reg=1.0e-3)
-            wa_res_c = wa_res - wa_res.mean(dim=0, keepdim=True)
-            wa_axis_ss = wa_res_c.square().sum(dim=0).clamp_min(1.0e-8)
-            # Per-action-axis 2-predictor F-test threshold: an oblique camera (e.g. side YZ) only observes
-            # vertical action axis a_z (1 of m_act axes), so evaluate max per-axis R^2 rather than diluting by 1/m_act!
-            obs_floor = max(0.14, 12.0 * 2.0 / float(max(n_n, 32)))
+
+            task_slices: list[Tensor | None] = [None]
+            if task_ids is not None and int(task_ids.numel()) == n_n:
+                tid_flat = task_ids.reshape(-1)
+                valid_t = [
+                    int(tv)
+                    for tv in torch.unique(tid_flat, sorted=True).tolist()
+                    if int((tid_flat == tv).sum().item()) >= 24
+                ]
+                if len(valid_t) >= 2:
+                    task_slices = [tid_flat == tv for tv in valid_t]
+
+            m_slices = len(task_slices)
             obs_cands: list[tuple[float, int]] = []
             for k in range(sp_ch):
                 if k in ctrl_kps or k in ctc_kps:
@@ -1598,23 +1750,44 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 # preserving static pre-contact targets that the arm approaches late in goal-directed demos!
                 if float(holo_pos_r2.item()) > 0.85 or float(holo_vel_r2.item()) > 0.20:
                     continue
-                x_pk = torch.cat([pk0, ones], dim=1)
-                wa_hat = x_pk @ _ridge_solve(x_pk, wa_res_c, reg=1.0e-3)
-                axis_r2 = 1.0 - (wa_res_c - wa_hat).square().sum(dim=0) / wa_axis_ss
-                obs_r2 = float(axis_r2.amax().item())
+
                 pk0_c = pk0 - pk0.mean(dim=0, keepdim=True)
                 pk1_c = pk1 - pk1.mean(dim=0, keepdim=True)
                 persist_pk = float(
                     (pk0_c * pk1_c).sum().clamp_min(0.0).square().item()
                     / ((pk0_c.square().sum() * pk1_c.square().sum()).item() + 1.0e-8)
                 )
-                if obs_r2 > obs_floor and persist_pk > 0.35:
-                    obs_cands.append((obs_r2, int(k)))
+                if persist_pk <= 0.35:
+                    continue
+
+                # Theorem 17.2: Evaluate per-task observability R^2 within each task slice so task-specific
+                # manipulands are never diluted by (1/M)^2 across tasks that manipulate other objects!
+                best_slice_margin = -1.0
+                best_slice_r2 = 0.0
+                for sl_mask in task_slices:
+                    p_m = pk0 if sl_mask is None else pk0[sl_mask]
+                    poly_m = poly_co if sl_mask is None else poly_co[sl_mask]
+                    wa_m = wa_f if sl_mask is None else wa_f[sl_mask]
+                    n_sm = int(p_m.shape[0])
+                    ones_m = torch.ones((n_sm, 1), device=dev, dtype=torch.float32)
+                    wa_res_m = wa_m - poly_m @ _ridge_solve(poly_m, wa_m, reg=1.0e-3)
+                    wa_res_mc = wa_res_m - wa_res_m.mean(dim=0, keepdim=True)
+                    wa_ss_m = wa_res_mc.square().sum(dim=0).clamp_min(1.0e-8)
+                    x_pkm = torch.cat([p_m, ones_m], dim=1)
+                    wa_hat_m = x_pkm @ _ridge_solve(x_pkm, wa_res_mc, reg=1.0e-3)
+                    ax_r2_m = 1.0 - (wa_res_mc - wa_hat_m).square().sum(dim=0) / wa_ss_m
+                    r2_m = float(ax_r2_m.amax().item())
+                    fl_m = max(0.14 if m_slices == 1 else 0.16, (12.0 if m_slices == 1 else 15.0) * 2.0 / float(max(n_sm, 32)))
+                    if r2_m - fl_m > best_slice_margin:
+                        best_slice_margin = r2_m - fl_m
+                        best_slice_r2 = r2_m
+                if best_slice_margin > 0.0:
+                    obs_cands.append((best_slice_r2, int(k)))
             if obs_cands:
                 obs_cands.sort(reverse=True)
                 best_obs = max(c[0] for c in obs_cands)
-                max_obs = max(2, int(self.config.stereo_complementary_dims))
-                obs_kps = [c[1] for c in obs_cands if c[0] >= 0.45 * best_obs][:max_obs]
+                max_obs = max(2 * m_slices, int(self.config.stereo_complementary_dims))
+                obs_kps = [c[1] for c in obs_cands if c[0] >= 0.40 * best_obs][:max_obs]
 
         keep_mask = torch.zeros((2 * sp_ch,), device=dev, dtype=torch.float32)
         for k in [*ctrl_kps, *ctc_kps, *obs_kps]:
@@ -1623,8 +1796,8 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         return torch.diag(keep_mask)
 
     def _restore_persisted_ctc_anchors(self, feat_dim: int, device: torch.device) -> None:
-        """Hydrate ContactTransitiveGramReg anchor bases from persisted safetensors buffers after checkpoint load."""
-        if not isinstance(self.gramreg, ContactTransitiveGramReg):
+        """Hydrate ContactTransitive/MultiTask anchor bases from persisted safetensors buffers after checkpoint load."""
+        if not isinstance(self.gramreg, (ContactTransitiveGramReg, MultiTaskSharedActuatorGramReg)):
             return
         if self.prev_uc_anchor.shape[0] != feat_dim:
             return
@@ -1636,8 +1809,8 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             self.gramreg._prev_up_src = self.prev_up_anchor[:, :p_cols].to(device=device, dtype=torch.float64).clone()
 
     def _persist_ctc_anchors(self) -> None:
-        """Save ContactTransitiveGramReg Procrustes anchor bases into registered safetensors buffers."""
-        if not isinstance(self.gramreg, ContactTransitiveGramReg):
+        """Save ContactTransitive/MultiTask Procrustes anchor bases into registered safetensors buffers."""
+        if not isinstance(self.gramreg, (ContactTransitiveGramReg, MultiTaskSharedActuatorGramReg)):
             return
         uc_s = self.gramreg._prev_uc_src
         up_s = self.gramreg._prev_up_src
@@ -1743,24 +1916,38 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                                 h_g0, h_g1 = hk0_d[valid_tr], hk1_d[valid_tr]
                                 gram_row_mask = valid_tr
 
-                    if isinstance(self.gramreg, ContactTransitiveGramReg):
+                    tids_tr = (
+                        self._cached_tr_task_ids
+                        if (self._cached_tr_task_ids is not None and self._cached_tr_task_ids.shape[0] == z_tr0.shape[0])
+                        else self._extract_task_ids(batch, z_tr0.shape[0], z_tr0.device)
+                    )
+                    tids_g0 = tids_tr[gram_row_mask] if gram_row_mask is not None else tids_tr
+
+                    if isinstance(self.gramreg, (ContactTransitiveGramReg, MultiTaskSharedActuatorGramReg)):
+                        ddp_window_updated = False
                         if self._is_ddp_active() and self.gramreg.window_size > 0:
-                            with torch.no_grad():
-                                ws = dist.get_world_size()
-                                g_h0 = [torch.zeros_like(h_g0) for _ in range(ws)]
-                                g_a0 = [torch.zeros_like(a_g0) for _ in range(ws)]
-                                g_h1 = [torch.zeros_like(h_g1) for _ in range(ws)]
-                                dist.all_gather(g_h0, h_g0.detach().contiguous())
-                                dist.all_gather(g_a0, a_g0.detach().contiguous())
-                                dist.all_gather(g_h1, h_g1.detach().contiguous())
-                                self.gramreg._update_and_get_window(
-                                    torch.cat(g_h0, dim=0),
-                                    torch.cat(g_a0, dim=0),
-                                    torch.cat(g_h1, dim=0),
-                                )
+                            ddp_window_updated = self._ddp_sync_gramreg_window(h_g0, a_g0, h_g1, tids_g0)
                         saved_uc = self.gramreg._prev_uc_src
                         saved_up = self.gramreg._prev_up_src
-                        loss_gram = self.gramreg(z_g0, a_g0, z_g1, h_t=h_g0, h_next=h_g1)
+                        if isinstance(self.gramreg, MultiTaskSharedActuatorGramReg):
+                            loss_gram = self.gramreg(
+                                z_g0,
+                                a_g0,
+                                z_g1,
+                                task_ids=tids_g0,
+                                h_t=h_g0,
+                                h_next=h_g1,
+                                update_window=(not ddp_window_updated),
+                            )
+                        else:
+                            loss_gram = self.gramreg(
+                                z_g0,
+                                a_g0,
+                                z_g1,
+                                h_t=h_g0,
+                                h_next=h_g1,
+                                update_window=(not ddp_window_updated),
+                            )
                         # Preserve canonical Procrustes sign memory across transient 1-2 step passive-rank dips
                         cur_uc = self.gramreg._prev_uc_src
                         cur_up = self.gramreg._prev_up_src
@@ -1793,7 +1980,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                         loss_gram = self.gramreg(z_g0, a_g0, z_g1, h_t=h_g0)
                     if self.training:
                         ctrl_rk, ctc_rk, world_rk, holo_rk = self._refresh_subspace_buffers(
-                            z_g0.detach(), a_g0.detach(), z_g1.detach()
+                            z_g0.detach(), a_g0.detach(), z_g1.detach(), task_ids=tids_g0.detach()
                         )
                         self._persist_ctc_anchors()
                         lock_s = int(self.config.subspace_lock_steps)
@@ -1812,7 +1999,8 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                                     self._rank_dip_streak == 0
                                     and (
                                         ctc_rk >= ctrl_rk
-                                        or self.config.gramreg_mode not in ("contact_transitive", "auto")
+                                        or (isinstance(self.gramreg, MultiTaskSharedActuatorGramReg) and ctc_rk >= 1)
+                                        or self.config.gramreg_mode not in ("contact_transitive", "multitask_sim2wild", "auto")
                                         or zero_contact_confirmed
                                     )
                                 )
@@ -1820,7 +2008,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                             )
                         )
                         self._update_aux_camera_clean_subspaces(
-                            a_tr0, gram_row_mask, force_refresh=will_lock, step_idx=step_idx
+                            a_tr0, gram_row_mask, task_ids=tids_tr, force_refresh=will_lock, step_idx=step_idx
                         )
                         if will_lock:
                             self.locked_proj_weight.copy_(self.encoder.projector.weight.detach())
@@ -1849,7 +2037,13 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             loss_pred = 1.0e-2 * (z_step1 - z_curr.detach()).square().mean()
             if z_curr.shape[0] >= 12:
                 hk0, _ = self._gramreg_pre_features(h_curr, h_curr)
-                loss_gram = self.gramreg(z_curr[:, :d_prim], a_first, z_step1[:, :d_prim], h_t=hk0)
+                if isinstance(self.gramreg, MultiTaskSharedActuatorGramReg):
+                    tids_shuf = self._extract_task_ids(batch, z_curr.shape[0], z_curr.device)
+                    loss_gram = self.gramreg(
+                        z_curr[:, :d_prim], a_first, z_step1[:, :d_prim], task_ids=tids_shuf, h_t=hk0
+                    )
+                else:
+                    loss_gram = self.gramreg(z_curr[:, :d_prim], a_first, z_step1[:, :d_prim], h_t=hk0)
             else:
                 loss_gram = 1.0e-2 * z_curr[:, :d_prim].square().mean()
             ctrl_rk = int(self.active_ctrl_dim.item())
@@ -2212,9 +2406,79 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         return (elites * basin_w.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
 
     @torch.no_grad()
+    def _ddp_sync_gramreg_window(
+        self,
+        h_g0: Tensor,
+        a_g0: Tensor,
+        h_g1: Tensor,
+        tids_g0: Tensor,
+        *,
+        all_gather_fn: Any | None = None,
+        world_size: int | None = None,
+    ) -> bool:
+        """Gather variable-length valid transitions across DDP ranks safely without double-inserting local rows."""
+        if not isinstance(self.gramreg, (ContactTransitiveGramReg, MultiTaskSharedActuatorGramReg)):
+            return False
+        ws = int(world_size) if world_size is not None else int(dist.get_world_size())
+        if ws <= 1 or self.gramreg.window_size <= 0:
+            return False
+        gather_op = all_gather_fn if all_gather_fn is not None else dist.all_gather
+
+        dev = h_g0.device
+        loc_n = int(h_g0.shape[0])
+        n_tensor = torch.tensor([loc_n], device=dev, dtype=torch.long)
+        n_list = [torch.zeros((1,), device=dev, dtype=torch.long) for _ in range(ws)]
+        gather_op(n_list, n_tensor)
+        counts = [max(0, int(x.item())) for x in n_list]
+        max_n = max(counts, default=0)
+        if max_n <= 0:
+            return False
+
+        def _pad_rows_2d(x: Tensor) -> Tensor:
+            xc = x.detach().contiguous()
+            if int(xc.shape[0]) >= max_n:
+                return xc[:max_n]
+            pad_r = max_n - int(xc.shape[0])
+            return torch.cat([xc, torch.zeros((pad_r, int(xc.shape[1])), device=dev, dtype=xc.dtype)], dim=0)
+
+        h0_pad = _pad_rows_2d(h_g0)
+        a0_pad = _pad_rows_2d(a_g0)
+        h1_pad = _pad_rows_2d(h_g1)
+        g_h0 = [torch.zeros_like(h0_pad) for _ in range(ws)]
+        g_a0 = [torch.zeros_like(a0_pad) for _ in range(ws)]
+        g_h1 = [torch.zeros_like(h1_pad) for _ in range(ws)]
+        gather_op(g_h0, h0_pad)
+        gather_op(g_a0, a0_pad)
+        gather_op(g_h1, h1_pad)
+
+        cat_h0 = torch.cat([g_h0[r][: counts[r]] for r in range(ws) if counts[r] > 0], dim=0)
+        cat_a0 = torch.cat([g_a0[r][: counts[r]] for r in range(ws) if counts[r] > 0], dim=0)
+        cat_h1 = torch.cat([g_h1[r][: counts[r]] for r in range(ws) if counts[r] > 0], dim=0)
+
+        if isinstance(self.gramreg, MultiTaskSharedActuatorGramReg):
+            tc = tids_g0.detach().reshape(-1).contiguous()
+            tid_pad = (
+                tc[:max_n]
+                if int(tc.shape[0]) >= max_n
+                else torch.cat([tc, torch.zeros((max_n - int(tc.shape[0]),), device=dev, dtype=tc.dtype)], dim=0)
+            )
+            g_tid = [torch.zeros_like(tid_pad) for _ in range(ws)]
+            gather_op(g_tid, tid_pad)
+            cat_tid = torch.cat([g_tid[r][: counts[r]] for r in range(ws) if counts[r] > 0], dim=0)
+            self.gramreg._update_and_get_window(cat_h0, cat_a0, cat_h1, cat_tid)
+        else:
+            self.gramreg._update_and_get_window(cat_h0, cat_a0, cat_h1)
+        return True
+
+    @torch.no_grad()
     def select_action(self, batch: dict[str, Tensor], **kwargs: Any) -> Tensor:
         """Return single-step action `[B, action_dim]` using LeRobot's `_action_queue` chunk buffer."""
         self.eval()
+        if "task_index" in batch:
+            sample_t = next((v for k, v in batch.items() if k != "task_index" and isinstance(v, Tensor)), None)
+            bsz_t = int(sample_t.shape[0]) if (sample_t is not None and sample_t.ndim >= 1) else 1
+            dev_t = sample_t.device if sample_t is not None else self.ctrl_basis_full.device
+            self._extract_task_ids(batch, bsz_t, dev_t)
         if len(self._action_queue) == 0:
             actions = self.predict_action_chunk(batch, **kwargs)[:, : self.config.n_action_steps]
             self._action_queue.extend(actions.transpose(0, 1))

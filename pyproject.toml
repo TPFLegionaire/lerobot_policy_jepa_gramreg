@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lerobot_policy_jepa_gramreg"
-version = "0.4.0"
-description = "Third-party Hugging Face LeRobot v0.7+ policy plugin for Contact-Transitive and Controllability-Gramian JEPA world-model control with complementary 3D stereo & multi-camera occlusion belief filtering, Subspace Flow-Matching action chunks, and H-JEPA subgoal steering."
+version = "0.5.0"
+description = "Third-party Hugging Face LeRobot v0.7+ policy plugin for Multi-Task Shared-Actuator Sim-to-Wild and Contact-Transitive Gramian JEPA world-model control with complementary 3D stereo & multi-camera occlusion belief filtering, Subspace Flow-Matching action chunks, and H-JEPA subgoal steering."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -25,7 +25,7 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.4.0",
-    "jepa-gramreg>=1.4.0",
+    "jepa-gramreg>=1.5.0",
     "lerobot>=0.7.0",
 ]
 

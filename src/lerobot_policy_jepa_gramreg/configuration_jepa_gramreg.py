@@ -8,7 +8,7 @@ import math
 from lerobot.configs import NormalizationMode, PreTrainedConfig
 from lerobot.optim import AdamWConfig
 
-VALID_GRAMREG_MODES = ("auto", "contact_transitive", "kalman_minimal", "balanced")
+VALID_GRAMREG_MODES = ("auto", "multitask_sim2wild", "contact_transitive", "kalman_minimal", "balanced")
 VALID_VISION_BACKBONES = ("spotlight_conv", "dinov2_vits14")
 VALID_CHUNK_HEAD_TYPES = ("flow_matching", "deterministic")
 
@@ -77,6 +77,11 @@ class JEPAGramRegConfig(PreTrainedConfig):
     flow_num_branches: int = 4
     flow_max_branches: int = 16
     flow_inference_noise_scale: float = 0.45
+
+    # Multi-task shared-actuator co-training & task-intent routing (v0.5.0, Theorem 17)
+    # When num_tasks == 1 (default), zero task-embedding parameters are added for 0.00e+00 v0.1..v0.4 parity.
+    num_tasks: int = 1
+    task_embedding_dim: int = 16
 
     # Multi-camera occlusion-persistent & complementary 3D stereo Kalman belief filtering (v0.3-v0.4, Theorems 15 & 16)
     use_belief_filter: bool = True
@@ -161,6 +166,14 @@ class JEPAGramRegConfig(PreTrainedConfig):
         if int(self.stereo_complementary_dims) < 0:
             raise ValueError(
                 f"stereo_complementary_dims must be >= 0, got {self.stereo_complementary_dims!r}."
+            )
+        if int(self.num_tasks) < 1:
+            raise ValueError(f"num_tasks must be >= 1, got {self.num_tasks!r}.")
+        if int(self.task_embedding_dim) < 0:
+            raise ValueError(f"task_embedding_dim must be >= 0, got {self.task_embedding_dim!r}.")
+        if int(self.num_tasks) > 1 and int(self.task_embedding_dim) < 1:
+            raise ValueError(
+                f"task_embedding_dim must be >= 1 when num_tasks={self.num_tasks} > 1, got {self.task_embedding_dim!r}."
             )
         if self.n_obs_steps != 1:
             raise ValueError(

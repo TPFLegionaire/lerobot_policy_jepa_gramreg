@@ -1,0 +1,1069 @@
+{
+  "benchmark": "v0.5.0_strict_zeroshot_mujoco_sim_to_real_so101_hardware",
+  "training_domain": "100% MuJoCo 4.2.0 SO-101 6-DoF Digital Twin (0 real training frames, 0 real stem frames, 0 real stats)",
+  "eval_dataset": "lerobot/svla_so101_pickplace (all 50 real physical dual-webcam episodes, 11,939 frames)",
+  "device": "NVIDIA GeForce RTX 3090",
+  "seeds": [
+    11,
+    23,
+    37,
+    53,
+    71
+  ],
+  "precision_threshold_deg": 18.0,
+  "inferred_ranks_v04_single": [
+    "(6up+2side)+0obj=8",
+    "(6up+2side)+2obj=10",
+    "(6up+2side)+8obj=16",
+    "(6up+2side)+8obj=16",
+    "(6up+2side)+2obj=10"
+  ],
+  "inferred_ranks_v05_multitask": [
+    "(6up+2side)+1mt_obj=9",
+    "(6up+2side)+2mt_obj=10",
+    "(6up+2side)+3mt_obj=11",
+    "(6up+2side)+2mt_obj=10",
+    "(6up+2side)+3mt_obj=11"
+  ],
+  "hub_checkpoint_reload_max_abs_diff": {
+    "lerobot-jepa-gramreg-so101-sim2real-v05": 0.0
+  },
+  "regimes": {
+    "clean_real_so101_zeroshot": {
+      "precision_sub_18deg_pct": {
+        "act_official": {
+          "mean": 28.47,
+          "std": 7.99,
+          "per_seed": [
+            16.88,
+            26.28,
+            24.32,
+            38.58,
+            36.28
+          ]
+        },
+        "diffusion_official": {
+          "mean": 27.58,
+          "std": 3.31,
+          "per_seed": [
+            24.13,
+            32.04,
+            29.62,
+            23.38,
+            28.71
+          ]
+        },
+        "sadl_jepa": {
+          "mean": 17.48,
+          "std": 4.2,
+          "per_seed": [
+            15.37,
+            20.84,
+            22.92,
+            10.95,
+            17.35
+          ]
+        },
+        "jepa_gramreg_v04_single": {
+          "mean": 31.16,
+          "std": 6.14,
+          "per_seed": [
+            35.82,
+            21.78,
+            39.35,
+            27.74,
+            31.13
+          ]
+        },
+        "jepa_gramreg_v05_sim2wild": {
+          "mean": 27.67,
+          "std": 3.04,
+          "per_seed": [
+            25.43,
+            28.38,
+            23.03,
+            31.03,
+            30.49
+          ]
+        }
+      },
+      "precision_sub_15deg_pct": {
+        "act_official": {
+          "mean": 18.99,
+          "std": 6.9,
+          "per_seed": [
+            7.47,
+            17.17,
+            18.16,
+            26.89,
+            25.24
+          ]
+        },
+        "diffusion_official": {
+          "mean": 16.6,
+          "std": 2.78,
+          "per_seed": [
+            15.04,
+            21.88,
+            14.49,
+            14.67,
+            16.93
+          ]
+        },
+        "sadl_jepa": {
+          "mean": 9.47,
+          "std": 3.01,
+          "per_seed": [
+            7.47,
+            9.21,
+            15.14,
+            6.48,
+            9.04
+          ]
+        },
+        "jepa_gramreg_v04_single": {
+          "mean": 23.82,
+          "std": 6.37,
+          "per_seed": [
+            26.3,
+            15.6,
+            34.59,
+            21.79,
+            20.82
+          ]
+        },
+        "jepa_gramreg_v05_sim2wild": {
+          "mean": 22.44,
+          "std": 2.94,
+          "per_seed": [
+            20.02,
+            21.57,
+            18.92,
+            26.57,
+            25.13
+          ]
+        }
+      },
+      "joint_mae_deg": {
+        "act_official": {
+          "mean": 24.25,
+          "std": 0.8,
+          "per_seed": [
+            23.19,
+            24.68,
+            23.77,
+            24.06,
+            25.53
+          ]
+        },
+        "diffusion_official": {
+          "mean": 25.1,
+          "std": 1.26,
+          "per_seed": [
+            27.11,
+            24.71,
+            23.24,
+            24.89,
+            25.54
+          ]
+        },
+        "sadl_jepa": {
+          "mean": 31.46,
+          "std": 1.36,
+          "per_seed": [
+            33.99,
+            30.13,
+            31.68,
+            30.97,
+            30.54
+          ]
+        },
+        "jepa_gramreg_v04_single": {
+          "mean": 26.03,
+          "std": 3.51,
+          "per_seed": [
+            23.48,
+            32.92,
+            23.88,
+            24.35,
+            25.53
+          ]
+        },
+        "jepa_gramreg_v05_sim2wild": {
+          "mean": 28.51,
+          "std": 2.22,
+          "per_seed": [
+            28.0,
+            28.4,
+            32.7,
+            26.3,
+            27.13
+          ]
+        }
+      }
+    },
+    "real_wild_lighting_glare_shift": {
+      "precision_sub_18deg_pct": {
+        "act_official": {
+          "mean": 21.09,
+          "std": 6.98,
+          "per_seed": [
+            15.15,
+            22.51,
+            13.41,
+            21.15,
+            33.23
+          ]
+        },
+        "diffusion_official": {
+          "mean": 29.12,
+          "std": 4.66,
+          "per_seed": [
+            29.33,
+            25.24,
+            37.84,
+            28.16,
+            25.03
+          ]
+        },
+        "sadl_jepa": {
+          "mean": 23.98,
+          "std": 1.98,
+          "per_seed": [
+            26.3,
+            21.15,
+            26.16,
+            22.85,
+            23.45
+          ]
+        },
+        "jepa_gramreg_v04_single": {
+          "mean": 29.29,
+          "std": 4.77,
+          "per_seed": [
+            23.92,
+            27.96,
+            37.3,
+            25.61,
+            31.65
+          ]
+        },
+        "jepa_gramreg_v05_sim2wild": {
+          "mean": 25.23,
+          "std": 2.64,
+          "per_seed": [
+            29.22,
+            21.57,
+            23.68,
+            24.76,
+            26.92
+          ]
+        }
+      },
+      "precision_sub_15deg_pct": {
+        "act_official": {
+          "mean": 13.02,
+          "std": 6.15,
+          "per_seed": [
+            9.63,
+            14.24,
+            7.68,
+            9.03,
+            24.5
+          ]
+        },
+        "diffusion_official": {
+          "mean": 19.48,
+          "std": 3.41,
+          "per_seed": [
+            19.81,
+            16.44,
+            25.73,
+            19.02,
+            16.4
+          ]
+        },
+        "sadl_jepa": {
+          "mean": 15.52,
+          "std": 2.28,
+          "per_seed": [
+            15.8,
+            14.03,
+            19.24,
+            12.43,
+            16.09
+          ]
+        },
+        "jepa_gramreg_v04_single": {
+          "mean": 22.37,
+          "std": 5.4,
+          "per_seed": [
+            18.51,
+            20.73,
+            32.97,
+            18.6,
+            21.03
+          ]
+        },
+        "jepa_gramreg_v05_sim2wild": {
+          "mean": 18.51,
+          "std": 2.26,
+          "per_seed": [
+            22.29,
+            15.71,
+            17.84,
+            19.55,
+            17.14
+          ]
+        }
+      },
+      "joint_mae_deg": {
+        "act_official": {
+          "mean": 28.05,
+          "std": 2.89,
+          "per_seed": [
+            29.62,
+            24.4,
+            32.78,
+            26.73,
+            26.73
+          ]
+        },
+        "diffusion_official": {
+          "mean": 25.29,
+          "std": 2.29,
+          "per_seed": [
+            25.91,
+            26.78,
+            21.35,
+            24.43,
+            27.99
+          ]
+        },
+        "sadl_jepa": {
+          "mean": 30.08,
+          "std": 1.22,
+          "per_seed": [
+            28.35,
+            31.71,
+            30.97,
+            29.06,
+            30.28
+          ]
+        },
+        "jepa_gramreg_v04_single": {
+          "mean": 26.66,
+          "std": 1.0,
+          "per_seed": [
+            27.34,
+            27.72,
+            24.83,
+            26.55,
+            26.85
+          ]
+        },
+        "jepa_gramreg_v05_sim2wild": {
+          "mean": 29.94,
+          "std": 2.96,
+          "per_seed": [
+            27.8,
+            32.55,
+            34.39,
+            26.92,
+            28.05
+          ]
+        }
+      }
+    },
+    "real_up_webcam_blackout": {
+      "precision_sub_18deg_pct": {
+        "act_official": {
+          "mean": 22.35,
+          "std": 6.07,
+          "per_seed": [
+            14.61,
+            20.52,
+            18.05,
+            31.03,
+            27.55
+          ]
+        },
+        "diffusion_official": {
+          "mean": 25.63,
+          "std": 1.95,
+          "per_seed": [
+            25.76,
+            22.09,
+            26.7,
+            27.95,
+            25.66
+          ]
+        },
+        "sadl_jepa": {
+          "mean": 17.29,
+          "std": 5.52,
+          "per_seed": [
+            10.82,
+            18.85,
+            10.92,
+            21.57,
+            24.29
+          ]
+        },
+        "jepa_gramreg_v04_single": {
+          "mean": 26.87,
+          "std": 7.68,
+          "per_seed": [
+            19.7,
+            19.06,
+            40.32,
+            27.42,
+            27.87
+          ]
+        },
+        "jepa_gramreg_v05_sim2wild": {
+          "mean": 25.1,
+          "std": 2.71,
+          "per_seed": [
+            28.03,
+            21.57,
+            22.49,
+            28.06,
+            25.34
+          ]
+        }
+      },
+      "precision_sub_15deg_pct": {
+        "act_official": {
+          "mean": 13.83,
+          "std": 4.04,
+          "per_seed": [
+            9.52,
+            11.83,
+            11.03,
+            16.15,
+            20.61
+          ]
+        },
+        "diffusion_official": {
+          "mean": 17.76,
+          "std": 2.1,
+          "per_seed": [
+            17.21,
+            15.08,
+            21.51,
+            17.96,
+            17.03
+          ]
+        },
+        "sadl_jepa": {
+          "mean": 9.27,
+          "std": 3.05,
+          "per_seed": [
+            6.28,
+            13.51,
+            5.3,
+            10.63,
+            10.62
+          ]
+        },
+        "jepa_gramreg_v04_single": {
+          "mean": 20.07,
+          "std": 7.99,
+          "per_seed": [
+            11.36,
+            14.35,
+            34.59,
+            19.98,
+            20.08
+          ]
+        },
+        "jepa_gramreg_v05_sim2wild": {
+          "mean": 19.11,
+          "std": 2.7,
+          "per_seed": [
+            21.75,
+            16.86,
+            15.57,
+            22.53,
+            18.82
+          ]
+        }
+      },
+      "joint_mae_deg": {
+        "act_official": {
+          "mean": 27.89,
+          "std": 2.22,
+          "per_seed": [
+            30.02,
+            27.13,
+            30.45,
+            24.32,
+            27.51
+          ]
+        },
+        "diffusion_official": {
+          "mean": 29.01,
+          "std": 1.83,
+          "per_seed": [
+            28.59,
+            31.15,
+            30.11,
+            25.75,
+            29.48
+          ]
+        },
+        "sadl_jepa": {
+          "mean": 30.32,
+          "std": 2.17,
+          "per_seed": [
+            31.09,
+            30.31,
+            33.79,
+            27.2,
+            29.22
+          ]
+        },
+        "jepa_gramreg_v04_single": {
+          "mean": 28.64,
+          "std": 3.46,
+          "per_seed": [
+            30.27,
+            33.93,
+            23.35,
+            27.8,
+            27.87
+          ]
+        },
+        "jepa_gramreg_v05_sim2wild": {
+          "mean": 30.34,
+          "std": 3.73,
+          "per_seed": [
+            27.12,
+            33.85,
+            35.79,
+            26.84,
+            28.11
+          ]
+        }
+      }
+    },
+    "real_side_webcam_blackout": {
+      "precision_sub_18deg_pct": {
+        "act_official": {
+          "mean": 16.97,
+          "std": 5.47,
+          "per_seed": [
+            11.9,
+            20.84,
+            11.57,
+            14.88,
+            25.66
+          ]
+        },
+        "diffusion_official": {
+          "mean": 24.22,
+          "std": 4.99,
+          "per_seed": [
+            23.16,
+            18.64,
+            33.62,
+            23.06,
+            22.61
+          ]
+        },
+        "sadl_jepa": {
+          "mean": 20.39,
+          "std": 7.32,
+          "per_seed": [
+            17.64,
+            30.58,
+            17.19,
+            26.57,
+            9.99
+          ]
+        },
+        "jepa_gramreg_v04_single": {
+          "mean": 21.79,
+          "std": 5.62,
+          "per_seed": [
+            15.91,
+            17.49,
+            31.89,
+            23.06,
+            20.61
+          ]
+        },
+        "jepa_gramreg_v05_sim2wild": {
+          "mean": 27.38,
+          "std": 6.63,
+          "per_seed": [
+            25.43,
+            22.3,
+            36.76,
+            33.26,
+            19.14
+          ]
+        }
+      },
+      "precision_sub_15deg_pct": {
+        "act_official": {
+          "mean": 10.86,
+          "std": 3.97,
+          "per_seed": [
+            7.03,
+            12.98,
+            8.0,
+            8.61,
+            17.67
+          ]
+        },
+        "diffusion_official": {
+          "mean": 15.5,
+          "std": 3.38,
+          "per_seed": [
+            13.1,
+            11.83,
+            21.62,
+            15.09,
+            15.88
+          ]
+        },
+        "sadl_jepa": {
+          "mean": 13.23,
+          "std": 4.85,
+          "per_seed": [
+            12.99,
+            20.31,
+            10.7,
+            16.15,
+            5.99
+          ]
+        },
+        "jepa_gramreg_v04_single": {
+          "mean": 15.99,
+          "std": 6.46,
+          "per_seed": [
+            10.71,
+            11.52,
+            28.22,
+            16.79,
+            12.72
+          ]
+        },
+        "jepa_gramreg_v05_sim2wild": {
+          "mean": 21.64,
+          "std": 7.93,
+          "per_seed": [
+            20.35,
+            15.81,
+            32.11,
+            29.01,
+            10.94
+          ]
+        }
+      },
+      "joint_mae_deg": {
+        "act_official": {
+          "mean": 28.55,
+          "std": 2.92,
+          "per_seed": [
+            31.79,
+            25.13,
+            31.3,
+            29.43,
+            25.09
+          ]
+        },
+        "diffusion_official": {
+          "mean": 26.23,
+          "std": 2.09,
+          "per_seed": [
+            27.22,
+            26.45,
+            22.19,
+            27.16,
+            28.14
+          ]
+        },
+        "sadl_jepa": {
+          "mean": 27.91,
+          "std": 1.59,
+          "per_seed": [
+            28.28,
+            26.79,
+            28.7,
+            25.59,
+            30.21
+          ]
+        },
+        "jepa_gramreg_v04_single": {
+          "mean": 28.5,
+          "std": 1.08,
+          "per_seed": [
+            28.98,
+            29.49,
+            26.53,
+            28.21,
+            29.29
+          ]
+        },
+        "jepa_gramreg_v05_sim2wild": {
+          "mean": 27.24,
+          "std": 1.76,
+          "per_seed": [
+            27.89,
+            29.52,
+            24.96,
+            25.43,
+            28.41
+          ]
+        }
+      }
+    },
+    "real_dual_webcam_blackout": {
+      "precision_sub_18deg_pct": {
+        "act_official": {
+          "mean": 19.01,
+          "std": 4.14,
+          "per_seed": [
+            13.85,
+            22.3,
+            16.0,
+            17.75,
+            25.13
+          ]
+        },
+        "diffusion_official": {
+          "mean": 26.01,
+          "std": 4.19,
+          "per_seed": [
+            23.7,
+            22.62,
+            34.16,
+            25.72,
+            23.87
+          ]
+        },
+        "sadl_jepa": {
+          "mean": 18.25,
+          "std": 2.05,
+          "per_seed": [
+            18.83,
+            14.76,
+            19.68,
+            20.62,
+            17.35
+          ]
+        },
+        "jepa_gramreg_v04_single": {
+          "mean": 26.88,
+          "std": 4.39,
+          "per_seed": [
+            20.78,
+            25.34,
+            34.38,
+            26.46,
+            27.44
+          ]
+        },
+        "jepa_gramreg_v05_sim2wild": {
+          "mean": 27.48,
+          "std": 1.91,
+          "per_seed": [
+            29.55,
+            26.07,
+            26.59,
+            29.97,
+            25.24
+          ]
+        }
+      },
+      "precision_sub_15deg_pct": {
+        "act_official": {
+          "mean": 11.49,
+          "std": 3.46,
+          "per_seed": [
+            8.66,
+            14.24,
+            9.84,
+            7.86,
+            16.82
+          ]
+        },
+        "diffusion_official": {
+          "mean": 16.84,
+          "std": 2.63,
+          "per_seed": [
+            14.07,
+            15.71,
+            21.73,
+            17.11,
+            15.56
+          ]
+        },
+        "sadl_jepa": {
+          "mean": 11.64,
+          "std": 1.34,
+          "per_seed": [
+            11.9,
+            9.11,
+            13.08,
+            12.22,
+            11.88
+          ]
+        },
+        "jepa_gramreg_v04_single": {
+          "mean": 20.16,
+          "std": 4.9,
+          "per_seed": [
+            14.29,
+            18.64,
+            29.19,
+            19.66,
+            19.03
+          ]
+        },
+        "jepa_gramreg_v05_sim2wild": {
+          "mean": 20.71,
+          "std": 2.44,
+          "per_seed": [
+            22.73,
+            21.36,
+            20.11,
+            23.06,
+            16.3
+          ]
+        }
+      },
+      "joint_mae_deg": {
+        "act_official": {
+          "mean": 27.79,
+          "std": 2.03,
+          "per_seed": [
+            30.57,
+            26.09,
+            29.96,
+            26.01,
+            26.32
+          ]
+        },
+        "diffusion_official": {
+          "mean": 26.78,
+          "std": 1.4,
+          "per_seed": [
+            27.55,
+            27.11,
+            24.7,
+            25.81,
+            28.73
+          ]
+        },
+        "sadl_jepa": {
+          "mean": 30.88,
+          "std": 1.25,
+          "per_seed": [
+            30.01,
+            30.71,
+            33.25,
+            29.73,
+            30.68
+          ]
+        },
+        "jepa_gramreg_v04_single": {
+          "mean": 27.67,
+          "std": 1.57,
+          "per_seed": [
+            28.38,
+            29.91,
+            25.15,
+            27.05,
+            27.88
+          ]
+        },
+        "jepa_gramreg_v05_sim2wild": {
+          "mean": 28.94,
+          "std": 2.09,
+          "per_seed": [
+            27.21,
+            30.88,
+            31.78,
+            26.3,
+            28.53
+          ]
+        }
+      }
+    }
+  },
+  "real_room_shift_latent_nuisance_pct": {
+    "act_official": {
+      "mean": 99.37,
+      "std": 1.26,
+      "per_seed": [
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        96.86
+      ]
+    },
+    "diffusion_official": {
+      "mean": 100.0,
+      "std": 0.0,
+      "per_seed": [
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0
+      ]
+    },
+    "sadl_jepa": {
+      "mean": 63.76,
+      "std": 11.06,
+      "per_seed": [
+        73.77,
+        71.63,
+        70.14,
+        59.19,
+        44.06
+      ]
+    },
+    "jepa_gramreg_v04_single": {
+      "mean": 72.81,
+      "std": 17.83,
+      "per_seed": [
+        91.59,
+        57.61,
+        92.82,
+        48.22,
+        73.8
+      ]
+    },
+    "jepa_gramreg_v05_sim2wild": {
+      "mean": 60.39,
+      "std": 20.5,
+      "per_seed": [
+        40.42,
+        55.28,
+        100.0,
+        52.14,
+        54.13
+      ]
+    }
+  },
+  "real_blackout_latent_nuisance_pct": {
+    "act_official": {
+      "mean": 100.0,
+      "std": 0.0,
+      "per_seed": [
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0
+      ]
+    },
+    "diffusion_official": {
+      "mean": 100.0,
+      "std": 0.0,
+      "per_seed": [
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0
+      ]
+    },
+    "sadl_jepa": {
+      "mean": 100.0,
+      "std": 0.0,
+      "per_seed": [
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0
+      ]
+    },
+    "jepa_gramreg_v04_single": {
+      "mean": 79.23,
+      "std": 18.05,
+      "per_seed": [
+        100.0,
+        58.14,
+        98.67,
+        59.85,
+        79.52
+      ]
+    },
+    "jepa_gramreg_v05_sim2wild": {
+      "mean": 52.48,
+      "std": 24.58,
+      "per_seed": [
+        31.97,
+        48.89,
+        100.0,
+        35.58,
+        45.98
+      ]
+    }
+  },
+  "sim_table_swap_latent_nuisance_pct": {
+    "act_official": {
+      "mean": 96.63,
+      "std": 6.74,
+      "per_seed": [
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        83.15
+      ]
+    },
+    "diffusion_official": {
+      "mean": 88.2,
+      "std": 22.63,
+      "per_seed": [
+        42.97,
+        100.0,
+        100.0,
+        98.04,
+        100.0
+      ]
+    },
+    "sadl_jepa": {
+      "mean": 100.0,
+      "std": 0.0,
+      "per_seed": [
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0
+      ]
+    },
+    "jepa_gramreg_v04_single": {
+      "mean": 99.78,
+      "std": 0.45,
+      "per_seed": [
+        100.0,
+        98.88,
+        100.0,
+        100.0,
+        100.0
+      ]
+    },
+    "jepa_gramreg_v05_sim2wild": {
+      "mean": 89.93,
+      "std": 14.39,
+      "per_seed": [
+        100.0,
+        100.0,
+        63.1,
+        86.55,
+        100.0
+      ]
+    }
+  }
+}
