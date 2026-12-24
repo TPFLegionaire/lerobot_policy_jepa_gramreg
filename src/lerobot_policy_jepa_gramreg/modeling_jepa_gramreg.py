@@ -825,6 +825,11 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         ]
         self._aux_stereo_obs_slots: set[int] = set()
         self._hierarchical_planner: Any | None = None
+        self._last_eval_z_world: Tensor | None = None
+        self._prev_eval_z_world: Tensor | None = None
+        self._prev_eval_z_pred: Tensor | None = None
+        self._in_select_action: bool = False
+        self.last_edge_surgery_diagnostics: Any | None = None
         self._action_queue: deque[Tensor] = deque([], maxlen=self.config.n_action_steps)
         self.reset()
 
@@ -904,6 +909,12 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 loaded_cfg.num_tasks = 1
             if "task_embedding_dim" not in raw_cfg:
                 loaded_cfg.task_embedding_dim = 16
+            if "prag_weight" not in raw_cfg:
+                loaded_cfg.prag_weight = 0.0
+            if "enable_online_edge_surgery" not in raw_cfg:
+                loaded_cfg.enable_online_edge_surgery = False
+            if "edge_surgery_surprise_threshold" not in raw_cfg:
+                loaded_cfg.edge_surgery_surprise_threshold = 0.05
             config = loaded_cfg
         return super().from_pretrained(
             pretrained_name_or_path,
@@ -959,10 +970,47 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         return torch.full((bsz,), self._active_task_index, device=device, dtype=torch.long)
 
     def reset(self) -> None:
-        """Clear cached action chunk queue and online belief filter state at episode start (`env.reset()`)."""
+        """Clear cached action chunk queue, online belief filter, and edge-surgery step memory at episode start."""
         self._action_queue = deque([], maxlen=self.config.n_action_steps)
+        self._last_eval_z_world = None
+        self._prev_eval_z_world = None
+        self._prev_eval_z_pred = None
+        self.last_edge_surgery_diagnostics = None
         if self.belief_filter is not None:
             self.belief_filter.reset()
+
+    @torch.no_grad()
+    def _maybe_check_edge_surgery(self, z_obs_world: Tensor) -> bool:
+        if (
+            self.config.enable_online_edge_surgery
+            and self._hierarchical_planner is not None
+            and getattr(self._hierarchical_planner, "is_built", False)
+            and hasattr(self._hierarchical_planner, "sever_edge_on_surprise")
+            and self._prev_eval_z_world is not None
+            and self._prev_eval_z_pred is not None
+            and self._prev_eval_z_world.shape == z_obs_world.shape
+        ):
+            prev_w = self._prev_eval_z_world
+            prev_p = self._prev_eval_z_pred
+            # Consume step transition memory once so immediate replanning does not re-check the same pair
+            self._prev_eval_z_world = None
+            self._prev_eval_z_pred = None
+            diag = self._hierarchical_planner.sever_edge_on_surprise(
+                prev_w,
+                z_obs_world,
+                prev_p,
+                surprise_threshold=float(self.config.edge_surgery_surprise_threshold),
+            )
+            self.last_edge_surgery_diagnostics = diag
+            return bool(getattr(diag, "triggered_surgery", False))
+        return False
+
+    @torch.no_grad()
+    def _record_edge_surgery_prediction(self, z_obs_world: Tensor, act_step: Tensor) -> None:
+        if self.config.enable_online_edge_surgery and self._hierarchical_planner is not None:
+            self._prev_eval_z_world = z_obs_world.detach()
+            z_p = self.predictor(z_obs_world, act_step)
+            self._prev_eval_z_pred = self.project_to_world_subspace(z_p).detach()
 
     @property
     def ctrl_basis(self) -> Tensor:
@@ -985,7 +1033,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         """Project latent `z [B, D]` onto `U_world`, zeroing `ker W_H` clutter & holonomic shadows."""
         if not bool(self.basis_initialized.item()):
             return z
-        u_w = self.world_basis.to(device=z.device, dtype=z.dtype)
+        u_w = self.world_basis.detach().clone().to(device=z.device, dtype=z.dtype)
         return (z @ u_w) @ u_w.T
 
     def _active_stereo_comp_indices(self) -> list[int]:
@@ -1871,8 +1919,23 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
 
             z_pred = self.predictor(z_wm0, a_tr0)
             loss_pred = F.mse_loss(z_pred, z_wm1)
-            a_idm = self.idm_head(torch.cat([z_wm0, z_wm1 - z_wm0], dim=-1))
-            loss_idm = F.mse_loss(a_idm, a_tr0)
+            w_prag = float(self.config.prag_weight)
+            idm_dt = next(self.idm_head.parameters()).dtype
+            with torch.amp.autocast(device_type=z_wm0.device.type, enabled=False):
+                z0_orag = z_wm0.to(dtype=idm_dt)
+                z1_orag = z_wm1.to(dtype=idm_dt)
+                atr_f = a_tr0.to(dtype=torch.float32)
+                a_idm = self.idm_head(torch.cat([z0_orag, z1_orag - z0_orag], dim=-1)).to(dtype=torch.float32)
+                loss_orag = F.mse_loss(a_idm, atr_f)
+                if w_prag > 0.0:
+                    z0_p = self.project_to_world_subspace(z_wm0.detach()).to(dtype=idm_dt)
+                    zp_p = self.project_to_world_subspace(z_pred).to(dtype=idm_dt)
+                    a_prag = self.idm_head(torch.cat([z0_p, zp_p - z0_p], dim=-1)).to(dtype=torch.float32)
+                    loss_prag = F.mse_loss(a_prag, atr_f)
+                    loss_idm = (1.0 - w_prag) * loss_orag + w_prag * loss_prag
+                else:
+                    loss_prag = loss_orag.new_zeros(())
+                    loss_idm = loss_orag
 
             if z_tr0.shape[0] >= 12 and step_idx >= int(self.config.gramreg_warmup_steps):
                 if bool(self.proj_locked.item()):
@@ -2032,8 +2095,24 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         else:
             # Shuffled single-frame chunk batch fallback: multi-step predictor-IDM cycle consistency
             z_step1 = self.predictor(z_curr, a_first)
-            a_rec = self.idm_head(torch.cat([z_curr, z_step1 - z_curr], dim=-1))
-            loss_idm = F.mse_loss(a_rec, a_first)
+            w_prag_fb = float(self.config.prag_weight)
+            idm_dt_fb = next(self.idm_head.parameters()).dtype
+            with torch.amp.autocast(device_type=z_curr.device.type, enabled=False):
+                atr_fb = a_first.to(dtype=torch.float32)
+                zc_fb = z_curr.to(dtype=idm_dt_fb)
+                zs1_fb = z_step1.to(dtype=idm_dt_fb)
+                a_rec_orag = self.idm_head(torch.cat([zc_fb, zs1_fb - zc_fb], dim=-1)).to(dtype=torch.float32)
+                l_orag_fb = F.mse_loss(a_rec_orag, atr_fb)
+                if w_prag_fb > 0.0:
+                    z0_p_fb = self.project_to_world_subspace(z_curr.detach()).to(dtype=idm_dt_fb)
+                    zp_p_fb = self.project_to_world_subspace(z_step1).to(dtype=idm_dt_fb)
+                    a_rec_prag = self.idm_head(torch.cat([z0_p_fb, zp_p_fb - z0_p_fb], dim=-1)).to(dtype=torch.float32)
+                    l_prag_fb = F.mse_loss(a_rec_prag, atr_fb)
+                    loss_idm = (1.0 - w_prag_fb) * l_orag_fb + w_prag_fb * l_prag_fb
+                    loss_prag = l_prag_fb.detach()
+                else:
+                    loss_idm = l_orag_fb
+                    loss_prag = l_orag_fb.new_zeros(())
             loss_pred = 1.0e-2 * (z_step1 - z_curr.detach()).square().mean()
             if z_curr.shape[0] >= 12:
                 hk0, _ = self._gramreg_pre_features(h_curr, h_curr)
@@ -2265,6 +2344,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             "action_l1_loss": float(loss_action.detach().item()),
             "jepa_pred_loss": float(loss_pred.detach().item()),
             "idm_loss": float(loss_idm.detach().item()),
+            "prag_loss": float(loss_prag.detach().item()),
             "gramreg_loss": float(loss_gram.detach().item()),
             "belief_loss": float(loss_belief.detach().item()),
             "controllable_rank": int(ctrl_rk),
@@ -2286,19 +2366,30 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             if was_training:
                 self.train(True)
 
-    def _predict_action_chunk_eval(self, batch: dict[str, Tensor]) -> Tensor:
-        z_curr, _, cam_latents, cam_gates = self.encoder.encode_with_cameras(batch)
-        z_vel: Tensor | None = None
-        if self.belief_filter is not None and cam_latents is not None and cam_gates is not None:
-            u_w_opt = self._active_world_basis_or_none(z_curr.device, z_curr.dtype)
-            z_world, z_vel, _ = self.belief_filter.step(
-                cam_latents,
-                cam_gates,
-                predictor_fn=self.predictor,
-                world_basis=u_w_opt,
-            )
+    def _predict_action_chunk_eval(
+        self,
+        batch: dict[str, Tensor],
+        *,
+        _preencoded_state: tuple[Tensor, Tensor, Tensor | None] | None = None,
+    ) -> Tensor:
+        if _preencoded_state is not None:
+            z_curr, z_world, z_vel = _preencoded_state
+            self._last_eval_z_world = z_world.detach()
         else:
-            z_world = self.project_to_world_subspace(z_curr)
+            z_curr, _, cam_latents, cam_gates = self.encoder.encode_with_cameras(batch)
+            z_vel = None
+            if self.belief_filter is not None and cam_latents is not None and cam_gates is not None:
+                u_w_opt = self._active_world_basis_or_none(z_curr.device, z_curr.dtype)
+                z_world, z_vel, _ = self.belief_filter.step(
+                    cam_latents,
+                    cam_gates,
+                    predictor_fn=self.predictor,
+                    world_basis=u_w_opt,
+                )
+            else:
+                z_world = self.project_to_world_subspace(z_curr)
+            self._last_eval_z_world = z_world.detach()
+            self._maybe_check_edge_surgery(z_world)
         chunk_in = self._compose_chunk_head_input(z_world, batch, z_vel=z_vel)
         flow_branches: Tensor | None = None
         if self.flow_chunk_head is not None:
@@ -2315,6 +2406,8 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             base_chunk, flank_chunk, push_chunk, _ = self.chunk_head(chunk_in)
 
         if not self.config.use_contact_switch_mpc or self.config.mpc_num_candidates <= 1:
+            if not self._in_select_action:
+                self._record_edge_surgery_prediction(z_world, base_chunk[:, 0, :])
             return base_chunk
 
         bsz = z_curr.shape[0]
@@ -2403,7 +2496,10 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         in_basin = (dist_to_best <= basin_rad).to(dtype=elites.dtype)
         in_basin[:, 0] = 1.0
         basin_w = in_basin / in_basin.sum(dim=1, keepdim=True).clamp_min(1.0)
-        return (elites * basin_w.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
+        chosen_chunk = (elites * basin_w.unsqueeze(-1).unsqueeze(-1)).sum(dim=1)
+        if not self._in_select_action:
+            self._record_edge_surgery_prediction(z_world, chosen_chunk[:, 0, :])
+        return chosen_chunk
 
     @torch.no_grad()
     def _ddp_sync_gramreg_window(
@@ -2479,21 +2575,58 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             bsz_t = int(sample_t.shape[0]) if (sample_t is not None and sample_t.ndim >= 1) else 1
             dev_t = sample_t.device if sample_t is not None else self.ctrl_basis_full.device
             self._extract_task_ids(batch, bsz_t, dev_t)
+        need_midqueue_obs = (self.belief_filter is not None) or (
+            self.config.enable_online_edge_surgery and self._hierarchical_planner is not None
+        )
+        z_obs_w: Tensor | None = None
         if len(self._action_queue) == 0:
-            actions = self.predict_action_chunk(batch, **kwargs)[:, : self.config.n_action_steps]
+            self._in_select_action = True
+            try:
+                actions = self.predict_action_chunk(batch, **kwargs)[:, : self.config.n_action_steps]
+            finally:
+                self._in_select_action = False
             self._action_queue.extend(actions.transpose(0, 1))
-        elif self.belief_filter is not None:
-            # Propagate 1-step causal U_world belief & velocity on intermediate queued steps too!
+            if need_midqueue_obs:
+                z_obs_w = (
+                    self._last_eval_z_world
+                    if self._last_eval_z_world is not None
+                    else self.project_to_world_subspace(self.encoder.encode_with_cameras(batch)[0])
+                )
+        elif need_midqueue_obs:
             z_c, _, cam_lat, cam_g = self.encoder.encode_with_cameras(batch)
-            if cam_lat is not None and cam_g is not None:
+            z_vel_cur: Tensor | None = None
+            if self.belief_filter is not None and cam_lat is not None and cam_g is not None:
                 u_w_opt = self._active_world_basis_or_none(z_c.device, z_c.dtype)
-                self.belief_filter.step(
+                z_obs_w, z_vel_cur, _ = self.belief_filter.step(
                     cam_lat,
                     cam_g,
                     predictor_fn=self.predictor,
                     world_basis=u_w_opt,
                 )
+            else:
+                z_obs_w = self.project_to_world_subspace(z_c)
+            triggered_now = self._maybe_check_edge_surgery(z_obs_w)
+            # If edge surgery just severed a doorway mid-queue, flush stale queued steps and replan
+            # using the already-stepped belief state (never double-stepping KalmanWorldBeliefFilter)!
+            if triggered_now:
+                self._action_queue.clear()
+                self._in_select_action = True
+                was_training = self.training
+                self.eval()
+                try:
+                    actions = self._predict_action_chunk_eval(
+                        batch, _preencoded_state=(z_c, z_obs_w, z_vel_cur)
+                    )[:, : self.config.n_action_steps]
+                finally:
+                    if was_training:
+                        self.train(True)
+                    self._in_select_action = False
+                self._action_queue.extend(actions.transpose(0, 1))
+                if self._last_eval_z_world is not None:
+                    z_obs_w = self._last_eval_z_world
         act_out = self._action_queue.popleft()
+        if z_obs_w is not None:
+            self._record_edge_surgery_prediction(z_obs_w, act_out)
         if self.belief_filter is not None:
             self.belief_filter.record_action(act_out)
         return act_out

@@ -101,16 +101,19 @@ class JEPAGramRegConfig(PreTrainedConfig):
     action_chunk_coeff: float = 1.0
     jepa_pred_coeff: float = 0.45
     idm_coeff: float = 0.60
+    prag_weight: float = 0.0
     gramreg_coeff: float = 1.10
     belief_loss_coeff: float = 0.45
 
-    # Online Contact-Switch Subspace MPC refinement during predict_action_chunk
+    # Online Contact-Switch Subspace MPC & Zero-Gradient Voronoi Edge Surgery (v0.6.0, Theorem 18)
     use_contact_switch_mpc: bool = True
     mpc_horizon: int = 4
     mpc_num_candidates: int = 24
     mpc_num_elites: int = 6
     mpc_noise_std: float = 0.18
     mpc_trust_weight: float = 0.35
+    enable_online_edge_surgery: bool = False
+    edge_surgery_surprise_threshold: float = 0.05
 
     # Optimizer preset
     optimizer_lr: float = 3.0e-4
@@ -174,6 +177,12 @@ class JEPAGramRegConfig(PreTrainedConfig):
         if int(self.num_tasks) > 1 and int(self.task_embedding_dim) < 1:
             raise ValueError(
                 f"task_embedding_dim must be >= 1 when num_tasks={self.num_tasks} > 1, got {self.task_embedding_dim!r}."
+            )
+        if not (math.isfinite(self.prag_weight) and 0.0 <= self.prag_weight <= 1.0):
+            raise ValueError(f"prag_weight must lie in [0.0, 1.0], got {self.prag_weight!r}.")
+        if not (math.isfinite(self.edge_surgery_surprise_threshold) and self.edge_surgery_surprise_threshold >= 0.0):
+            raise ValueError(
+                f"edge_surgery_surprise_threshold must be finite and >= 0.0, got {self.edge_surgery_surprise_threshold!r}."
             )
         if self.n_obs_steps != 1:
             raise ValueError(
