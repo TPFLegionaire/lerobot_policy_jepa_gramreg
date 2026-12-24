@@ -29,7 +29,7 @@ def _state_only_features(dim: int = 4, act_dim: int = 2) -> tuple[dict[str, Poli
 
 
 def test_v060_version_validation_and_v05_from_pretrained_parity(tmp_path: Path) -> None:
-    assert lpjg.__version__ == "0.6.0"
+    assert tuple(int(x) for x in lpjg.__version__.split(".")) >= (0, 6, 0)
     in_ft, out_ft = _state_only_features()
 
     with pytest.raises(ValueError, match="prag_weight"):

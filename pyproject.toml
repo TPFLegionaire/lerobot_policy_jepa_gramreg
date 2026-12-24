@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lerobot_policy_jepa_gramreg"
-version = "0.6.0"
+version = "0.6.1"
 description = "Third-party Hugging Face LeRobot v0.7+ policy plugin for Gramian JEPA world-model control with ORAG+PRAG dual-residual action grounding, zero-gradient surprise-gated Voronoi edge surgery, multi-camera stereo/occlusion belief filtering, and Subspace Flow-Matching action chunks."
 readme = "README.md"
 license = { text = "MIT" }
