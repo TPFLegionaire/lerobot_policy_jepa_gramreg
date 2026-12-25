@@ -36,6 +36,7 @@ from jepa_gramreg.multitask import (
     infer_multitask_world_subspace,
 )
 from jepa_gramreg.subspace_flow import (
+    PRAGReflowActionDistiller,
     align_subspace_procrustes,
     infer_contact_transitive_subspace,
     infer_controllable_subspace,
@@ -268,15 +269,17 @@ class _SpotlightMultimodalEncoder(nn.Module):
         else:
             img_f = img.to(dtype=torch.float32)
         finite_img = torch.isfinite(img_f).reshape(img_f.shape[0], -1).all(dim=-1)
-        img_safe = torch.nan_to_num(img_f, nan=0.0, posinf=0.0, neginf=0.0)
+        img_safe_f32 = torch.nan_to_num(img_f, nan=0.0, posinf=0.0, neginf=0.0)
+        proj_dt = self.projector.weight.dtype
 
         if self.dinov2 is not None:
             # DINOv2ControlAdapter expects [0, 1] float RGB and applies ImageNet mean/std internally
-            x01 = torch.clamp(img_safe, 0.0, 1.0)
-            toks = self.dinov2.extract_tokens(x01)
-            feat = self.dinov2.adapter.encode_pre_projector(toks)
-            gate = compute_camera_image_gate(x01)
-            gate = torch.where(finite_img, gate, torch.zeros_like(gate))
+            x01_f32 = torch.clamp(img_safe_f32, 0.0, 1.0)
+            dino_dt = next(self.dinov2.parameters()).dtype
+            toks = self.dinov2.extract_tokens(x01_f32.to(dtype=dino_dt))
+            feat = self.dinov2.adapter.encode_pre_projector(toks).to(dtype=proj_dt)
+            gate = compute_camera_image_gate(x01_f32)
+            gate = torch.where(finite_img, gate, torch.zeros_like(gate)).to(dtype=proj_dt)
             feat = torch.where((gate > 0.0).unsqueeze(-1), feat, torch.zeros_like(feat))
             return feat, gate
 
@@ -292,21 +295,27 @@ class _SpotlightMultimodalEncoder(nn.Module):
             c_tok_filter = self.token_filter
             c_val_filter = self.value_filter
 
-        toks = c_backbone(img_safe)  # [B, 1024, tok_dim]
+        bb_dt = next(c_backbone.parameters()).dtype
+        img_in = (
+            torch.nan_to_num(img, nan=0.0, posinf=0.0, neginf=0.0).to(dtype=bb_dt)
+            if (img.dtype == torch.float64 and bb_dt == torch.float64)
+            else img_safe_f32.to(dtype=bb_dt)
+        )
+        toks = c_backbone(img_in)  # [B, 1024, tok_dim]
         kp_maps = c_tok_filter(toks)
         pooled, attn = self.spatial_pool.forward_with_attention(kp_maps, grid_hw=c_backbone.grid_hw)
         gate = compute_spatial_softmax_precision(attn, raw_image=img_f)
-        gate = torch.where(finite_img, gate, torch.zeros_like(gate))
+        gate = torch.where(finite_img, gate, torch.zeros_like(gate)).to(dtype=proj_dt)
 
         if c_val_filter is not None:
-            vals = c_val_filter(toks).to(dtype=torch.float32)
-            att_vals = torch.einsum("bkn,bnv->bkv", attn, vals).reshape(
+            vals = c_val_filter(toks).to(dtype=proj_dt)
+            att_vals = torch.einsum("bkn,bnv->bkv", attn.to(dtype=proj_dt), vals).reshape(
                 toks.shape[0], self.config.spatial_channels * self.config.attended_value_dim
             )
-            feat = torch.cat([pooled.to(dtype=torch.float32), att_vals], dim=-1)
+            feat = torch.cat([pooled.to(dtype=proj_dt), att_vals], dim=-1)
         else:
             # Pure 2D spatial keypoint centroids [B, 2*K] (invariant to illumination & vignette intensity shifts)
-            feat = pooled[:, : 2 * self.config.spatial_channels].to(dtype=torch.float32)
+            feat = pooled[:, : 2 * self.config.spatial_channels].to(dtype=proj_dt)
         if self.config.use_belief_filter:
             feat = torch.where((gate > 0.0).unsqueeze(-1), feat, torch.zeros_like(feat))
         return feat, gate
@@ -322,10 +331,11 @@ class _SpotlightMultimodalEncoder(nn.Module):
         key_prefix: str = "",
         time_index: int | None = None,
     ) -> Tensor | None:
+        st_dt = self.state_mlp[0].weight.dtype if self.state_mlp is not None else self.projector.weight.dtype
         state_parts: list[Tensor] = []
         if self.has_robot_state:
             sk = f"{key_prefix}{OBS_STATE}" if f"{key_prefix}{OBS_STATE}" in batch else OBS_STATE
-            st = batch[sk].to(dtype=torch.float32)
+            st = batch[sk].to(dtype=st_dt)
             if time_index is not None and st.ndim == 3:
                 st = st[:, time_index]
             elif st.ndim == 3:
@@ -333,7 +343,7 @@ class _SpotlightMultimodalEncoder(nn.Module):
             state_parts.append(st)
         if self.has_env_state:
             ek = f"{key_prefix}{OBS_ENV_STATE}" if f"{key_prefix}{OBS_ENV_STATE}" in batch else OBS_ENV_STATE
-            est = batch[ek].to(dtype=torch.float32)
+            est = batch[ek].to(dtype=st_dt)
             if time_index is not None and est.ndim == 3:
                 est = est[:, time_index]
             elif est.ndim == 3:
@@ -649,6 +659,49 @@ class _SubspaceFlowActionChunkHead(nn.Module):
         best_chunk = ordered_branches[:, 0]
         return best_chunk, ordered_branches
 
+    @torch.no_grad()
+    def sample_unsorted_branches(
+        self,
+        cond: Tensor,
+        *,
+        num_steps: int = 3,
+        num_branches: int = 2,
+        noise_scale: float = 0.45,
+        init_anchors: Tensor | None = None,
+    ) -> Tensor:
+        """Integrate `K` antipodal Heun ODE branches preserving fixed `[+e_0, -e_0, ...]` anchor index order."""
+        bsz = cond.shape[0]
+        max_k = int(init_anchors.shape[0]) if init_anchors is not None else int(self.branch_seeds.shape[0])
+        k_use = max(1, min(int(num_branches), max_k))
+        cond_emb = self.cond_net(cond)
+        cond_rep = cond_emb.unsqueeze(1).expand(bsz, k_use, -1).reshape(bsz * k_use, -1)
+        if init_anchors is not None:
+            raw_seeds = init_anchors[:k_use].reshape(k_use, self.flat_dim).to(device=cond.device, dtype=cond.dtype)
+        else:
+            raw_seeds = self.branch_seeds[:k_use].to(device=cond.device, dtype=cond.dtype)
+        seeds = raw_seeds * float(noise_scale)
+        x = seeds.unsqueeze(0).expand(bsz, k_use, self.flat_dim).reshape(bsz * k_use, self.flat_dim).clone()
+
+        n_st = max(1, int(num_steps))
+        dt = 1.0 / float(n_st)
+        for s_i in range(n_st):
+            t0_val = max(0.01, min(0.98, s_i * dt))
+            t1_val = max(0.02, min(0.99, (s_i + 1) * dt))
+            t0 = torch.full((x.shape[0], 1), t0_val, device=cond.device, dtype=cond.dtype)
+            x1_p = self._denoise_x1(x, t0, cond_rep)
+            v0 = (x1_p - x) / max(1.0 - t0_val, 0.04)
+            x_euler = x + dt * v0
+            if s_i + 1 < n_st:
+                t1 = torch.full((x.shape[0], 1), t1_val, device=cond.device, dtype=cond.dtype)
+                x1_c = self._denoise_x1(x_euler, t1, cond_rep)
+                v1 = (x1_c - x_euler) / max(1.0 - t1_val, 0.04)
+                x = x + 0.5 * dt * (v0 + v1)
+            else:
+                x = x1_p
+        t_end = torch.full((x.shape[0], 1), 0.985, device=cond.device, dtype=cond.dtype)
+        x_polished = self._denoise_x1(x, t_end, cond_rep)
+        return x_polished.view(bsz, k_use, self.chunk_size, self.action_dim)
+
 
 class JEPAGramRegPolicy(PreTrainedPolicy):
     """Official LeRobot PreTrainedPolicy plugin backed by Contact-Transitive & Controllability GramReg."""
@@ -737,6 +790,18 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 hidden_dim=config.hidden_dim,
                 dropout=config.dropout,
             )
+        self.reflow_distiller: PRAGReflowActionDistiller | None = (
+            PRAGReflowActionDistiller(
+                cond_dim=chunk_cond_dim,
+                chunk_size=config.chunk_size,
+                action_dim=self.action_dim,
+                hidden_dim=config.hidden_dim,
+                dropout=config.dropout,
+                max_antipodal_pairs=max(2, (max(config.flow_max_branches, config.flow_num_branches) + 1) // 2),
+            )
+            if bool(getattr(config, "enable_prag_reflow_distill", False))
+            else None
+        )
 
         use_mt_gramreg = (config.gramreg_mode == "multitask_sim2wild") or (
             config.gramreg_mode == "auto" and self.num_tasks > 1
@@ -915,6 +980,16 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 loaded_cfg.enable_online_edge_surgery = False
             if "edge_surgery_surprise_threshold" not in raw_cfg:
                 loaded_cfg.edge_surgery_surprise_threshold = 0.05
+            if "enable_prag_reflow_distill" not in raw_cfg:
+                loaded_cfg.enable_prag_reflow_distill = False
+            if "reflow_distill_coeff" not in raw_cfg:
+                loaded_cfg.reflow_distill_coeff = 0.55
+            if "reflow_teacher_steps" not in raw_cfg:
+                loaded_cfg.reflow_teacher_steps = 3
+            if "reflow_teacher_mix" not in raw_cfg:
+                loaded_cfg.reflow_teacher_mix = 0.35
+            if "use_one_step_reflow_eval" not in raw_cfg:
+                loaded_cfg.use_one_step_reflow_eval = True
             config = loaded_cfg
         return super().from_pretrained(
             pretrained_name_or_path,
@@ -1884,7 +1959,8 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         self.encoder._cached_aux_xy_next = None
 
         z_curr, h_curr, cam_latents_curr, cam_gates_curr = self.encoder.encode_with_cameras(batch)
-        raw_act = batch[ACTION].to(dtype=torch.float32)
+        act_dt = z_curr.dtype if z_curr.dtype.is_floating_point else torch.float32
+        raw_act = batch[ACTION].to(dtype=act_dt)
         if raw_act.ndim == 2:
             target_chunk = raw_act.unsqueeze(1).expand(-1, self.config.chunk_size, -1)
         else:
@@ -2185,7 +2261,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                     w_prior=None,
                     world_basis=u_w_opt,
                 )
-                prev_act = batch["prev.action"].to(device=z_curr.device, dtype=torch.float32)
+                prev_act = batch["prev.action"].to(device=z_curr.device, dtype=z_curr.dtype)
                 if prev_act.ndim == 3:
                     prev_act = prev_act[:, 0, :]
                 w_prior_curr = self.project_to_world_subspace(self.predictor(w_prev_b.detach(), prev_act))
@@ -2321,8 +2397,52 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             pad_mask = batch[pad_key][:, : self.config.chunk_size]
             valid_mask = (~pad_mask).unsqueeze(-1).to(dtype=target_chunk.dtype)
 
+        loss_reflow = torch.zeros((), device=z_curr.device, dtype=target_chunk.dtype)
         if self.flow_chunk_head is not None:
             loss_action = self.flow_chunk_head.flow_matching_loss(chunk_in, target_chunk, valid_mask=valid_mask)
+            if self.reflow_distiller is not None:
+                if float(self.config.reflow_distill_coeff) > 0.0:
+                    k_rf = max(2, min(4, self.config.flow_num_branches))
+                    with torch.no_grad():
+                        rf_anchors = self.reflow_distiller.get_antipodal_anchors(
+                            k_rf,
+                            device=chunk_in.device,
+                            dtype=chunk_in.dtype,
+                        )
+                        teacher_br = self.flow_chunk_head.sample_unsorted_branches(
+                            chunk_in.detach(),
+                            num_steps=self.config.reflow_teacher_steps,
+                            num_branches=k_rf,
+                            noise_scale=self.config.flow_inference_noise_scale,
+                            init_anchors=rf_anchors,
+                        )
+                    u_w_rf = self._active_world_basis_or_none(z_vis_head.device, torch.float32)
+                    if u_w_rf is not None:
+                        u_w_rf = u_w_rf.clone()
+                    step_mix = min(
+                        float(self.config.reflow_teacher_mix),
+                        0.05 + float(self.train_step_count.item()) / 400.0,
+                    )
+                    pred_dt = next(self.predictor.parameters()).dtype
+                    idm_rf_dt = next(self.idm_head.parameters()).dtype
+                    loss_reflow = self.reflow_distiller.distillation_loss(
+                        chunk_in.detach(),
+                        z_vis_head.detach(),
+                        teacher_br,
+                        lambda z_r, a_s: self.predictor(z_r.to(dtype=pred_dt), a_s.to(dtype=pred_dt)),
+                        lambda z0, z1: self.idm_head(
+                            torch.cat([z0.to(dtype=idm_rf_dt), (z1 - z0).to(dtype=idm_rf_dt)], dim=-1)
+                        ),
+                        target_chunk=target_chunk,
+                        u_world=u_w_rf,
+                        teacher_mix=step_mix,
+                        valid_mask=valid_mask,
+                    ).to(dtype=target_chunk.dtype)
+                elif self.training:
+                    loss_reflow = sum(
+                        (0.0 * p.sum().to(dtype=target_chunk.dtype) for p in self.reflow_distiller.parameters()),
+                        start=loss_reflow,
+                    )
         else:
             assert self.chunk_head is not None
             pred_chunk, _, _, _ = self.chunk_head(chunk_in)
@@ -2335,6 +2455,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
 
         total_loss = (
             self.config.action_chunk_coeff * loss_action
+            + self.config.reflow_distill_coeff * loss_reflow
             + self.config.jepa_pred_coeff * loss_pred
             + self.config.idm_coeff * loss_idm
             + self.config.gramreg_coeff * loss_gram
@@ -2342,6 +2463,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         )
         loss_dict: dict[str, Any] = {
             "action_l1_loss": float(loss_action.detach().item()),
+            "reflow_distill_loss": float(loss_reflow.detach().item()),
             "jepa_pred_loss": float(loss_pred.detach().item()),
             "idm_loss": float(loss_idm.detach().item()),
             "prag_loss": float(loss_prag.detach().item()),
@@ -2392,7 +2514,29 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             self._maybe_check_edge_surgery(z_world)
         chunk_in = self._compose_chunk_head_input(z_world, batch, z_vel=z_vel)
         flow_branches: Tensor | None = None
-        if self.flow_chunk_head is not None:
+        used_one_step_reflow = bool(
+            self.reflow_distiller is not None and bool(getattr(self.config, "use_one_step_reflow_eval", True))
+        )
+        has_goal_obs = any(k.startswith("goal.observation.") for k in batch)
+        has_explicit_goal = ("goal_latent" in batch) or has_goal_obs
+        use_hier_active = bool(
+            self._hierarchical_planner is not None and getattr(self._hierarchical_planner, "is_built", False)
+        )
+        if used_one_step_reflow:
+            assert self.reflow_distiller is not None
+            base_chunk = self.reflow_distiller.predict_one_step(chunk_in, anchor_index=0)
+            if bool(getattr(self.config, "reflow_bypass_mpc", True)) and not has_explicit_goal and not use_hier_active:
+                if not self._in_select_action:
+                    self._record_edge_surgery_prediction(z_world, base_chunk[:, 0, :])
+                return base_chunk
+            alt_chunk = (
+                self.reflow_distiller.predict_one_step(chunk_in, anchor_index=1)
+                if int(self.reflow_distiller.antipodal_anchors.shape[0]) >= 2
+                else base_chunk
+            )
+            flank_chunk = alt_chunk
+            push_chunk = alt_chunk
+        elif self.flow_chunk_head is not None:
             base_chunk, flow_branches = self.flow_chunk_head.sample_branches_and_best(
                 chunk_in,
                 num_steps=self.config.flow_num_steps,
@@ -2416,7 +2560,6 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         h_steps = min(int(self.config.mpc_horizon), self.config.chunk_size)
 
         # Optional goal conditioning (`goal.*` prefix or `goal_latent`) masks nuisance ego pose via U_ctc!
-        has_goal_obs = any(k.startswith("goal.observation.") for k in batch)
         z_goal: Tensor | None = None
         if "goal_latent" in batch:
             z_goal = batch["goal_latent"].to(device=z_curr.device, dtype=z_curr.dtype)

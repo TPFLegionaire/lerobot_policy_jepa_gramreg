@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lerobot_policy_jepa_gramreg"
-version = "0.6.1"
-description = "Third-party Hugging Face LeRobot v0.7+ policy plugin for Gramian JEPA world-model control with ORAG+PRAG dual-residual action grounding, zero-gradient surprise-gated Voronoi edge surgery, multi-camera stereo/occlusion belief filtering, and Subspace Flow-Matching action chunks."
+version = "0.7.0"
+description = "Third-party Hugging Face LeRobot v0.7+ policy plugin for Gramian JEPA world-model control with 1-step Markovian PRAG-Reflow action-chunk distillation, ORAG+PRAG grounding, surprise-gated Voronoi edge surgery, and multi-camera stereo/occlusion belief filtering."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -25,7 +25,7 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.4.0",
-    "jepa-gramreg>=1.6.0",
+    "jepa-gramreg>=1.7.0",
     "lerobot>=0.7.0",
 ]
 
@@ -36,7 +36,7 @@ lerobot-jepa-so101-webcam-demo = "lerobot_policy_jepa_gramreg.scripts.run_so101_
 Homepage = "https://github.com/TPFLegionaire/lerobot_policy_jepa_gramreg"
 Repository = "https://github.com/TPFLegionaire/lerobot_policy_jepa_gramreg"
 CoreLibrary = "https://github.com/TPFLegionaire/jepa-gramre"
-Documentation = "https://zenodo.org/records/25464878"
+Documentation = "https://zenodo.org/records/25627149"
 Demo = "https://huggingface.co/spaces/ManuelBoissiere/jepa-gramreg"
 
 [tool.setuptools]

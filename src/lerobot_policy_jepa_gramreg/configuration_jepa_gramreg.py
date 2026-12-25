@@ -115,6 +115,15 @@ class JEPAGramRegConfig(PreTrainedConfig):
     enable_online_edge_surgery: bool = False
     edge_surgery_surprise_threshold: float = 0.05
 
+    # 1-Step Markovian PRAG-Selected Reflow Action-Chunk Distillation (v0.7.0, Theorem 19)
+    # When enable_prag_reflow_distill == False (default), zero distiller parameters are added for 0.00e+00 v0.1..v0.6.1 parity.
+    enable_prag_reflow_distill: bool = False
+    reflow_distill_coeff: float = 0.55
+    reflow_teacher_steps: int = 3
+    reflow_teacher_mix: float = 0.35
+    use_one_step_reflow_eval: bool = True
+    reflow_bypass_mpc: bool = True
+
     # Optimizer preset
     optimizer_lr: float = 3.0e-4
     optimizer_weight_decay: float = 1.0e-4
@@ -183,6 +192,18 @@ class JEPAGramRegConfig(PreTrainedConfig):
         if not (math.isfinite(self.edge_surgery_surprise_threshold) and self.edge_surgery_surprise_threshold >= 0.0):
             raise ValueError(
                 f"edge_surgery_surprise_threshold must be finite and >= 0.0, got {self.edge_surgery_surprise_threshold!r}."
+            )
+        if not (math.isfinite(self.reflow_distill_coeff) and self.reflow_distill_coeff >= 0.0):
+            raise ValueError(
+                f"reflow_distill_coeff must be finite and >= 0.0, got {self.reflow_distill_coeff!r}."
+            )
+        if int(self.reflow_teacher_steps) < 1:
+            raise ValueError(f"reflow_teacher_steps must be >= 1, got {self.reflow_teacher_steps!r}.")
+        if not (math.isfinite(self.reflow_teacher_mix) and 0.0 <= self.reflow_teacher_mix <= 1.0):
+            raise ValueError(f"reflow_teacher_mix must lie in [0.0, 1.0], got {self.reflow_teacher_mix!r}.")
+        if bool(self.enable_prag_reflow_distill) and self.chunk_head_type != "flow_matching":
+            raise ValueError(
+                "enable_prag_reflow_distill=True requires chunk_head_type='flow_matching' so antipodal flow branches exist."
             )
         if self.n_obs_steps != 1:
             raise ValueError(
