@@ -36,7 +36,7 @@ lerobot-jepa-so101-webcam-demo = "lerobot_policy_jepa_gramreg.scripts.run_so101_
 Homepage = "https://github.com/TPFLegionaire/lerobot_policy_jepa_gramreg"
 Repository = "https://github.com/TPFLegionaire/lerobot_policy_jepa_gramreg"
 CoreLibrary = "https://github.com/TPFLegionaire/jepa-gramre"
-Documentation = "https://zenodo.org/records/25627149"
+Documentation = "https://zenodo.org/records/25640811"
 Demo = "https://huggingface.co/spaces/ManuelBoissiere/jepa-gramreg"
 
 [tool.setuptools]
