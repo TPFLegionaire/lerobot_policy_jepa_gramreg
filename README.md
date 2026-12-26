@@ -364,7 +364,7 @@ action = policy.select_action(obs)  # [1, 2]
 
 ## References and citations
 
-- Manuel Boissiere, 2026. *Contact-Transitive, Multi-Camera Occlusion, Complementary 3D Stereo, and Multi-Task Sim-to-Wild Minimal-Realization World Models: Escaping Background Collapse, Symmetric Bifurcations, Noisy-TV Traps, Ego-Shadows, and Camera Blackouts in JEPAs*. Zenodo DOI: `10.5281/zenodo.25640811`.
+- Manuel Boissiere, 2026. *Contact-Transitive, Multi-Camera Occlusion, Complementary 3D Stereo, and Multi-Task Sim-to-Wild Minimal-Realization World Models: Escaping Background Collapse, Symmetric Bifurcations, Noisy-TV Traps, Ego-Shadows, and Camera Blackouts in JEPAs*. Zenodo DOI: `10.5281/zenodo.25653124`.
 - Manuel Boissiere, 2026. *Balanced-GramReg: Controllability-Gramian Spectral Regularization for Action-Conditioned JEPA World Models*. Zenodo DOI: `10.5281/zenodo.25316851`.
 - Remi Cadene et al., 2024 to 2026. *LeRobot: State-of-the-art Machine Learning for Real-World Robotics in PyTorch*. `https://github.com/huggingface/lerobot`.
 - Randall Balestriero and Yann LeCun, 2025 to 2026. *LeJEPA*, *stable-pretraining*, and *stable-worldmodel*. `https://github.com/galilai-group/stable-pretraining`.
