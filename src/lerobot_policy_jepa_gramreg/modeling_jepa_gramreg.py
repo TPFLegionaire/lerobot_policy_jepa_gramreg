@@ -30,7 +30,7 @@ from jepa_gramreg.gramreg import (
     KalmanMinimalGramReg,
     SupplyCoupledBalancedGramReg,
 )
-from jepa_gramreg.integrations import DINOv2ControlAdapter, SpatialSoftmaxPool2d
+from jepa_gramreg.integrations import DINOv2ControlAdapter, PretrainedViTGramRegAdapter, SpatialSoftmaxPool2d
 from jepa_gramreg.multitask import (
     MultiTaskSharedActuatorGramReg,
     infer_multitask_world_subspace,
@@ -55,12 +55,15 @@ class _SpotlightConvTokenBackbone(nn.Module):
         token_dim: int = 96,
         *,
         local_contrast_norm: bool = False,
+        affine_contrast_norm: bool = False,
     ) -> None:
         super().__init__()
         self.token_dim = int(token_dim)
         self.grid_hw = (32, 32)
         self.retina_norm: LocalRetinaContrastNorm | None = (
-            LocalRetinaContrastNorm(in_channels=in_channels) if local_contrast_norm else None
+            LocalRetinaContrastNorm(in_channels=in_channels, affine_invariant=bool(affine_contrast_norm))
+            if local_contrast_norm
+            else None
         )
         stem_in = self.retina_norm.out_channels if self.retina_norm is not None else int(in_channels)
         self.stem = nn.Sequential(
@@ -121,6 +124,31 @@ class _SpotlightMultimodalEncoder(nn.Module):
                     p.requires_grad_(False)
                 for p in self.dinov2.adapter.token_predictor.parameters():
                     p.requires_grad_(False)
+                if bool(getattr(config, "per_camera_dinov2_adapters", False)) and len(self.image_keys) > 1:
+                    for p in self.dinov2.adapter.parameters():
+                        p.requires_grad_(False)
+                    t_dim = int(self.dinov2.adapter.token_dim)
+                    n_pref = int(self.dinov2.adapter.num_prefix_tokens)
+                    self.cam_dino_adapters: nn.ModuleList | None = nn.ModuleList(
+                        [
+                            PretrainedViTGramRegAdapter(
+                                token_dim=t_dim,
+                                latent_dim=config.latent_dim,
+                                spatial_channels=sp_ch,
+                                attended_value_dim=val_dim,
+                                num_prefix_tokens=n_pref,
+                                softmax_temp=config.spotlight_temperature,
+                            )
+                            for _ in self.image_keys
+                        ]
+                    )
+                    for cad in self.cam_dino_adapters:
+                        for p in cad.projector.parameters():
+                            p.requires_grad_(False)
+                        for p in cad.token_predictor.parameters():
+                            p.requires_grad_(False)
+                else:
+                    self.cam_dino_adapters = None
                 self.conv_backbone: _SpotlightConvTokenBackbone | None = None
                 self.token_filter: nn.Module | None = None
                 self.value_filter: nn.Module | None = None
@@ -130,6 +158,7 @@ class _SpotlightMultimodalEncoder(nn.Module):
                 self.cam_value_filters: nn.ModuleList | None = None
             elif self.multi_cam_stems:
                 self.dinov2 = None
+                self.cam_dino_adapters = None
                 self.conv_backbone = None
                 self.token_filter = None
                 self.value_filter = None
@@ -140,6 +169,7 @@ class _SpotlightMultimodalEncoder(nn.Module):
                             in_channels=int(config.image_features[k].shape[0]),
                             token_dim=tok_dim,
                             local_contrast_norm=bool(config.local_contrast_norm),
+                            affine_contrast_norm=bool(getattr(config, "affine_contrast_norm", False)),
                         )
                         for k in self.image_keys
                     ]
@@ -157,6 +187,7 @@ class _SpotlightMultimodalEncoder(nn.Module):
                 self.spatial_pool = SpatialSoftmaxPool2d(temperature=config.spotlight_temperature)
             else:
                 self.dinov2 = None
+                self.cam_dino_adapters = None
                 self.cam_conv_backbones = None
                 self.cam_token_filters = None
                 self.cam_value_filters = None
@@ -165,6 +196,7 @@ class _SpotlightMultimodalEncoder(nn.Module):
                     in_channels=in_ch,
                     token_dim=tok_dim,
                     local_contrast_norm=bool(config.local_contrast_norm),
+                    affine_contrast_norm=bool(getattr(config, "affine_contrast_norm", False)),
                 )
                 self.token_filter = nn.Sequential(nn.LayerNorm(tok_dim), nn.Linear(tok_dim, sp_ch))
                 self.value_filter = (
@@ -176,6 +208,7 @@ class _SpotlightMultimodalEncoder(nn.Module):
             pre_dim += cam_feat_dim if self.multi_cam_belief else (len(self.image_keys) * cam_feat_dim)
         else:
             self.dinov2 = None
+            self.cam_dino_adapters = None
             self.conv_backbone = None
             self.token_filter = None
             self.value_filter = None
@@ -262,23 +295,36 @@ class _SpotlightMultimodalEncoder(nn.Module):
         self.last_camera_gates: Tensor | None = None
 
     def _encode_single_camera_with_gate(self, img: Tensor, cam_idx: int = 0) -> tuple[Tensor, Tensor]:
+        proj_dev = self.projector.weight.device
+        proj_dt = self.projector.weight.dtype
         if img.ndim == 5:
             img = img[:, -1]
+        if int(img.shape[0]) == 0:
+            return (
+                torch.zeros((0, self.cam_feat_dim), device=proj_dev, dtype=proj_dt),
+                torch.zeros((0,), device=proj_dev, dtype=proj_dt),
+            )
+        img = img.to(device=proj_dev)
         if img.dtype == torch.uint8:
             img_f = img.to(dtype=torch.float32) / 255.0
         else:
             img_f = img.to(dtype=torch.float32)
-        finite_img = torch.isfinite(img_f).reshape(img_f.shape[0], -1).all(dim=-1)
+        finite_img = torch.isfinite(img_f).flatten(1).all(dim=-1)
         img_safe_f32 = torch.nan_to_num(img_f, nan=0.0, posinf=0.0, neginf=0.0)
-        proj_dt = self.projector.weight.dtype
 
         if self.dinov2 is not None:
             # DINOv2ControlAdapter expects [0, 1] float RGB and applies ImageNet mean/std internally
             x01_f32 = torch.clamp(img_safe_f32, 0.0, 1.0)
             dino_dt = next(self.dinov2.parameters()).dtype
             toks = self.dinov2.extract_tokens(x01_f32.to(dtype=dino_dt))
-            feat = self.dinov2.adapter.encode_pre_projector(toks).to(dtype=proj_dt)
-            gate = compute_camera_image_gate(x01_f32)
+            ad_mod = self.cam_dino_adapters[cam_idx] if self.cam_dino_adapters is not None else self.dinov2.adapter
+            ad_dt = next(ad_mod.parameters()).dtype
+            feat_raw, attn_d, _ = ad_mod.encode_pre_projector_with_attention(toks.to(dtype=ad_dt))
+            feat = feat_raw.to(dtype=proj_dt)
+            if self.cam_dino_adapters is not None:
+                gate = compute_spatial_softmax_precision(attn_d, raw_image=x01_f32)
+            else:
+                gate = compute_camera_image_gate(x01_f32)
             gate = torch.where(finite_img, gate, torch.zeros_like(gate)).to(dtype=proj_dt)
             feat = torch.where((gate > 0.0).unsqueeze(-1), feat, torch.zeros_like(feat))
             return feat, gate
@@ -331,11 +377,12 @@ class _SpotlightMultimodalEncoder(nn.Module):
         key_prefix: str = "",
         time_index: int | None = None,
     ) -> Tensor | None:
+        st_dev = self.state_mlp[0].weight.device if self.state_mlp is not None else self.projector.weight.device
         st_dt = self.state_mlp[0].weight.dtype if self.state_mlp is not None else self.projector.weight.dtype
         state_parts: list[Tensor] = []
         if self.has_robot_state:
             sk = f"{key_prefix}{OBS_STATE}" if f"{key_prefix}{OBS_STATE}" in batch else OBS_STATE
-            st = batch[sk].to(dtype=st_dt)
+            st = batch[sk].to(device=st_dev, dtype=st_dt)
             if time_index is not None and st.ndim == 3:
                 st = st[:, time_index]
             elif st.ndim == 3:
@@ -343,7 +390,7 @@ class _SpotlightMultimodalEncoder(nn.Module):
             state_parts.append(st)
         if self.has_env_state:
             ek = f"{key_prefix}{OBS_ENV_STATE}" if f"{key_prefix}{OBS_ENV_STATE}" in batch else OBS_ENV_STATE
-            est = batch[ek].to(dtype=st_dt)
+            est = batch[ek].to(device=st_dev, dtype=st_dt)
             if time_index is not None and est.ndim == 3:
                 est = est[:, time_index]
             elif est.ndim == 3:
@@ -366,14 +413,58 @@ class _SpotlightMultimodalEncoder(nn.Module):
         """Return `(z, h_pre, cam_latents [B, C, D] | None, cam_gates [B, C] | None)`."""
         parts: list[Tensor] = []
         gates: list[Tensor] = []
-        for c_idx, cam_key in enumerate(self.image_keys):
-            k_use = f"{key_prefix}{cam_key}" if f"{key_prefix}{cam_key}" in batch else cam_key
-            cam_t = batch[k_use]
-            if time_index is not None and cam_t.ndim == 5:
-                cam_t = cam_t[:, time_index]
-            feat_c, gate_c = self._encode_single_camera_with_gate(cam_t, cam_idx=c_idx)
-            parts.append(feat_c)
-            gates.append(gate_c)
+        if self.dinov2 is not None and len(self.image_keys) > 1:
+            cam_tensors: list[Tensor] = []
+            for cam_key in self.image_keys:
+                k_use = f"{key_prefix}{cam_key}" if f"{key_prefix}{cam_key}" in batch else cam_key
+                cam_t = batch[k_use]
+                if time_index is not None and cam_t.ndim == 5:
+                    cam_t = cam_t[:, time_index]
+                elif cam_t.ndim == 5:
+                    cam_t = cam_t[:, -1]
+                cam_tensors.append(cam_t)
+            same_shape = all(ct.shape == cam_tensors[0].shape for ct in cam_tensors)
+            bsz_c = int(cam_tensors[0].shape[0])
+            if same_shape and bsz_c > 0:
+                proj_dev = self.projector.weight.device
+                proj_dt = self.projector.weight.dtype
+                dino_dt = next(self.dinov2.parameters()).dtype
+                fin_list: list[Tensor] = []
+                x01_list: list[Tensor] = []
+                for ct in cam_tensors:
+                    ct_dev = ct.to(device=proj_dev)
+                    cf = ct_dev.to(dtype=torch.float32) / 255.0 if ct_dev.dtype == torch.uint8 else ct_dev.to(dtype=torch.float32)
+                    fin_list.append(torch.isfinite(cf).flatten(1).all(dim=-1))
+                    x01_list.append(torch.clamp(torch.nan_to_num(cf, nan=0.0, posinf=0.0, neginf=0.0), 0.0, 1.0))
+                toks_cat = self.dinov2.extract_tokens(torch.cat(x01_list, dim=0).to(dtype=dino_dt))
+                toks_split = toks_cat.split([bsz_c] * len(self.image_keys), dim=0)
+                for c_idx in range(len(self.image_keys)):
+                    ad_mod = self.cam_dino_adapters[c_idx] if self.cam_dino_adapters is not None else self.dinov2.adapter
+                    ad_dt = next(ad_mod.parameters()).dtype
+                    f_raw, attn_d, _ = ad_mod.encode_pre_projector_with_attention(toks_split[c_idx].to(dtype=ad_dt))
+                    feat_c = f_raw.to(dtype=proj_dt)
+                    if self.cam_dino_adapters is not None:
+                        gate_c = compute_spatial_softmax_precision(attn_d, raw_image=x01_list[c_idx])
+                    else:
+                        gate_c = compute_camera_image_gate(x01_list[c_idx])
+                    gate_c = torch.where(fin_list[c_idx], gate_c, torch.zeros_like(gate_c)).to(dtype=proj_dt)
+                    feat_c = torch.where((gate_c > 0.0).unsqueeze(-1), feat_c, torch.zeros_like(feat_c))
+                    parts.append(feat_c)
+                    gates.append(gate_c)
+            else:
+                for c_idx, ct in enumerate(cam_tensors):
+                    feat_c, gate_c = self._encode_single_camera_with_gate(ct, cam_idx=c_idx)
+                    parts.append(feat_c)
+                    gates.append(gate_c)
+        else:
+            for c_idx, cam_key in enumerate(self.image_keys):
+                k_use = f"{key_prefix}{cam_key}" if f"{key_prefix}{cam_key}" in batch else cam_key
+                cam_t = batch[k_use]
+                if time_index is not None and cam_t.ndim == 5:
+                    cam_t = cam_t[:, time_index]
+                feat_c, gate_c = self._encode_single_camera_with_gate(cam_t, cam_idx=c_idx)
+                parts.append(feat_c)
+                gates.append(gate_c)
 
         if not parts:
             st_ctx = self.encode_state_context(batch, key_prefix=key_prefix, time_index=time_index)
@@ -766,8 +857,10 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         if self.task_z_gate is not None:
             nn.init.zeros_(self.task_z_gate.weight)
             nn.init.zeros_(self.task_z_gate.bias)
+        goal_cond_dim = (2 * self.latent_dim) if bool(getattr(config, "goal_conditioned_policy", False)) else 0
         chunk_cond_dim = (
             base_z_dim
+            + goal_cond_dim
             + (self.encoder.state_embed_dim if self.encoder.image_keys else 0)
             + task_emb_dim
         )
@@ -889,7 +982,7 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             None for _ in range(max(0, len(self.encoder.image_keys) - 1) if self.encoder.multi_cam_belief else 0)
         ]
         self._aux_stereo_obs_slots: set[int] = set()
-        self._hierarchical_planner: Any | None = None
+        self.__dict__["_hierarchical_planner"] = None
         self._last_eval_z_world: Tensor | None = None
         self._prev_eval_z_world: Tensor | None = None
         self._prev_eval_z_pred: Tensor | None = None
@@ -897,6 +990,62 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         self.last_edge_surgery_diagnostics: Any | None = None
         self._action_queue: deque[Tensor] = deque([], maxlen=self.config.n_action_steps)
         self.reset()
+
+    def _apply(self, fn: Any) -> JEPAGramRegPolicy:
+        super()._apply(fn)
+        hp = self.__dict__.get("_hierarchical_planner")
+        if isinstance(hp, nn.Module):
+            hp._apply(fn)
+        return self
+
+    def _save_pretrained(self, save_directory: Path) -> None:
+        super()._save_pretrained(save_directory)
+        save_dir = Path(save_directory)
+        if not (save_dir / "config.json").is_file():
+            return
+        meta_path = save_dir / "hierarchical_planner.json"
+        st_path = save_dir / "hierarchical_planner.safetensors"
+        hp = self.__dict__.get("_hierarchical_planner")
+        if hp is not None and getattr(hp, "is_built", False) and hasattr(hp, "get_extra_state"):
+            from safetensors.torch import save_file
+
+            extra = hp.get_extra_state()
+            tensors_to_save: dict[str, Tensor] = {}
+            scalars: dict[str, Any] = {}
+            for k_e, v_e in extra.items():
+                if isinstance(v_e, Tensor):
+                    tensors_to_save[k_e] = v_e.detach().cpu().contiguous()
+                elif v_e is not None:
+                    scalars[k_e] = v_e
+            init_kwargs: dict[str, Any] = {}
+            for attr_name in (
+                "max_nodes",
+                "lookahead_steps",
+                "direct_snap_scale",
+                "bidirectional_kinematic_edges",
+                "fallback_to_goal_when_disconnected",
+                "goal_mode",
+                "edge_radius_scale",
+                "midpoint_density_guard",
+                "step_hop_penalty",
+                "detour_stretch_snap",
+                "subgoal_blend",
+            ):
+                if hasattr(hp, attr_name):
+                    init_kwargs[attr_name] = getattr(hp, attr_name)
+            save_file(tensors_to_save, str(st_path))
+            meta_payload = {
+                "planner_class": type(hp).__name__,
+                "init_kwargs": init_kwargs,
+                "extra_scalars": scalars,
+                "tensor_keys": sorted(tensors_to_save.keys()),
+            }
+            meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
+        else:
+            if meta_path.is_file():
+                meta_path.unlink()
+            if st_path.is_file():
+                st_path.unlink()
 
     @classmethod
     def from_pretrained(
@@ -990,8 +1139,18 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 loaded_cfg.reflow_teacher_mix = 0.35
             if "use_one_step_reflow_eval" not in raw_cfg:
                 loaded_cfg.use_one_step_reflow_eval = True
+            if "reflow_bypass_mpc" not in raw_cfg:
+                loaded_cfg.reflow_bypass_mpc = True
+            if "affine_contrast_norm" not in raw_cfg:
+                loaded_cfg.affine_contrast_norm = False
+            if "per_camera_dinov2_adapters" not in raw_cfg:
+                loaded_cfg.per_camera_dinov2_adapters = False
+            if "goal_conditioned_policy" not in raw_cfg:
+                loaded_cfg.goal_conditioned_policy = False
+            if "subgoal_routed_reflow" not in raw_cfg:
+                loaded_cfg.subgoal_routed_reflow = False
             config = loaded_cfg
-        return super().from_pretrained(
+        policy = super().from_pretrained(
             pretrained_name_or_path,
             config=config,
             force_download=force_download,
@@ -1004,10 +1163,75 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             strict=strict,
             **kwargs,
         )
+        hp_meta_file: Path | None = None
+        hp_st_file: Path | None = None
+        local_dir = Path(pretrained_name_or_path)
+        if (local_dir / "hierarchical_planner.json").is_file() and (
+            local_dir / "hierarchical_planner.safetensors"
+        ).is_file():
+            hp_meta_file = local_dir / "hierarchical_planner.json"
+            hp_st_file = local_dir / "hierarchical_planner.safetensors"
+        elif (
+            isinstance(pretrained_name_or_path, str)
+            and "/" in pretrained_name_or_path
+            and not local_dir.exists()
+        ):
+            try:
+                from huggingface_hub import hf_hub_download
+
+                hp_meta_file = Path(
+                    hf_hub_download(
+                        repo_id=pretrained_name_or_path,
+                        filename="hierarchical_planner.json",
+                        force_download=force_download,
+                        proxies=proxies,
+                        token=token,
+                        cache_dir=str(cache_dir) if cache_dir is not None else None,
+                        local_files_only=local_files_only,
+                        revision=revision,
+                    )
+                )
+                hp_st_file = Path(
+                    hf_hub_download(
+                        repo_id=pretrained_name_or_path,
+                        filename="hierarchical_planner.safetensors",
+                        force_download=force_download,
+                        proxies=proxies,
+                        token=token,
+                        cache_dir=str(cache_dir) if cache_dir is not None else None,
+                        local_files_only=local_files_only,
+                        revision=revision,
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                hp_meta_file = None
+                hp_st_file = None
+
+        if hp_meta_file is not None and hp_st_file is not None:
+            from jepa_gramreg import HierarchicalGramianPlanner
+            from safetensors.torch import load_file
+
+            meta_obj = json.loads(hp_meta_file.read_text(encoding="utf-8"))
+            hp_inst = HierarchicalGramianPlanner(**meta_obj.get("init_kwargs", {}))
+            pol_param = next(policy.parameters(), None)
+            if pol_param is not None:
+                hp_inst.to(device=pol_param.device)
+            restored_extra: dict[str, Any] = dict(meta_obj.get("extra_scalars", {}))
+            loaded_tensors = load_file(str(hp_st_file))
+            restored_extra.update(loaded_tensors)
+            hp_inst.set_extra_state(restored_extra)
+            policy.attach_hierarchical_planner(hp_inst)
+        return policy
 
     def attach_hierarchical_planner(self, planner: Any | None) -> None:
         """Attach an optional `HierarchicalGramianPlanner` (`H-JEPA`) for dead-end barrier detours."""
-        self._hierarchical_planner = planner
+        if "_hierarchical_planner" in self._modules:
+            del self._modules["_hierarchical_planner"]
+        if isinstance(planner, nn.Module):
+            pol_param = next(self.parameters(), None)
+            if pol_param is not None:
+                planner.to(device=pol_param.device)
+        self.__dict__["_hierarchical_planner"] = planner
 
     def get_optim_params(self) -> list[nn.Parameter]:
         return [p for p in self.parameters() if p.requires_grad]
@@ -1343,12 +1567,46 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         self.basis_initialized.fill_(True)
         return d_c_tot, self._last_ctc_rank, d_w_tot, self._last_holo_pruned
 
+    def _resolve_goal_world_latent(
+        self,
+        z_world: Tensor,
+        batch: dict[str, Tensor],
+        *,
+        z_fallback: Tensor | None = None,
+        route_via_planner: bool = False,
+    ) -> Tensor:
+        """Resolve `[B, D]` goal/waypoint latent in `U_world` (optionally Voronoi-subgoal-routed, Theorem 20.1)."""
+        z_goal_raw: Tensor
+        if "goal_latent" in batch:
+            zg = batch["goal_latent"].to(device=z_world.device, dtype=z_world.dtype)
+            z_goal_raw = zg.expand(z_world.shape[0], -1) if (zg.shape[0] == 1 and z_world.shape[0] != 1) else zg
+        elif any(k.startswith("goal.observation.") for k in batch):
+            zg, _ = self.encoder(batch, key_prefix="goal.")
+            zg = zg.to(device=z_world.device, dtype=z_world.dtype)
+            z_goal_raw = zg.expand(z_world.shape[0], -1) if (zg.shape[0] == 1 and z_world.shape[0] != 1) else zg
+        elif z_fallback is not None and z_fallback.shape == z_world.shape:
+            z_goal_raw = z_fallback.to(device=z_world.device, dtype=z_world.dtype)
+        else:
+            z_goal_raw = z_world
+        z_goal_w = self.project_to_world_subspace(z_goal_raw)
+        if (
+            route_via_planner
+            and self._hierarchical_planner is not None
+            and getattr(self._hierarchical_planner, "is_built", False)
+            and hasattr(self._hierarchical_planner, "route_subgoal_latent")
+        ):
+            z_routed, _ = self._hierarchical_planner.route_subgoal_latent(z_world, z_goal_w)
+            return z_routed.to(device=z_world.device, dtype=z_world.dtype)
+        return z_goal_w
+
     def _compose_chunk_head_input(
         self,
         z_world: Tensor,
         batch: dict[str, Tensor],
         *,
         z_vel: Tensor | None = None,
+        z_goal_fallback: Tensor | None = None,
+        route_via_planner: bool = False,
     ) -> Tensor:
         z_parts: list[Tensor] = [z_world]
         if self.use_visual_belief and self.config.belief_include_velocity:
@@ -1363,6 +1621,16 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 z_base = z_base * (2.0 * torch.sigmoid(self.task_z_gate(t_emb)))
 
         parts: list[Tensor] = [z_base]
+        if bool(getattr(self.config, "goal_conditioned_policy", False)):
+            zg_w = self._resolve_goal_world_latent(
+                z_world,
+                batch,
+                z_fallback=z_goal_fallback,
+                route_via_planner=route_via_planner,
+            )
+            if self.training and bool(self.basis_initialized.item()):
+                zg_w = zg_w.detach()
+            parts.extend([zg_w, zg_w - z_world])
         if self.encoder.image_keys and self.encoder.state_embed_dim > 0:
             st_ctx = self.encoder.encode_state_context(batch)
             if st_ctx is not None:
@@ -2390,7 +2658,8 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
             else:
                 z_vis_head = z_world.detach() if self.training else z_world
 
-        chunk_in = self._compose_chunk_head_input(z_vis_head, batch, z_vel=z_vel_head)
+        z_goal_fb = z_tr1.detach() if (has_real_next and z_tr1.shape == z_vis_head.shape) else None
+        chunk_in = self._compose_chunk_head_input(z_vis_head, batch, z_vel=z_vel_head, z_goal_fallback=z_goal_fb)
         pad_key = "pad.time.action" if "pad.time.action" in batch else ("action_is_pad" if "action_is_pad" in batch else None)
         valid_mask: Tensor | None = None
         if pad_key is not None:
@@ -2512,7 +2781,16 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
                 z_world = self.project_to_world_subspace(z_curr)
             self._last_eval_z_world = z_world.detach()
             self._maybe_check_edge_surgery(z_world)
-        chunk_in = self._compose_chunk_head_input(z_world, batch, z_vel=z_vel)
+        use_subgoal_reflow = bool(
+            getattr(self.config, "goal_conditioned_policy", False)
+            and getattr(self.config, "subgoal_routed_reflow", True)
+        )
+        chunk_in = self._compose_chunk_head_input(
+            z_world,
+            batch,
+            z_vel=z_vel,
+            route_via_planner=use_subgoal_reflow,
+        )
         flow_branches: Tensor | None = None
         used_one_step_reflow = bool(
             self.reflow_distiller is not None and bool(getattr(self.config, "use_one_step_reflow_eval", True))
@@ -2525,7 +2803,9 @@ class JEPAGramRegPolicy(PreTrainedPolicy):
         if used_one_step_reflow:
             assert self.reflow_distiller is not None
             base_chunk = self.reflow_distiller.predict_one_step(chunk_in, anchor_index=0)
-            if bool(getattr(self.config, "reflow_bypass_mpc", True)) and not has_explicit_goal and not use_hier_active:
+            if bool(getattr(self.config, "reflow_bypass_mpc", True)) and (
+                use_subgoal_reflow or (not has_explicit_goal and not use_hier_active)
+            ):
                 if not self._in_select_action:
                     self._record_edge_surgery_prediction(z_world, base_chunk[:, 0, :])
                 return base_chunk

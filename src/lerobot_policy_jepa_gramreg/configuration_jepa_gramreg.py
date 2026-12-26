@@ -51,6 +51,8 @@ class JEPAGramRegConfig(PreTrainedConfig):
     attended_value_dim: int = 8
     spotlight_temperature: float = 0.08
     local_contrast_norm: bool = True
+    affine_contrast_norm: bool = False
+    per_camera_dinov2_adapters: bool = False
     latent_dim: int = 24
     hidden_dim: int = 192
     dropout: float = 0.05
@@ -123,6 +125,8 @@ class JEPAGramRegConfig(PreTrainedConfig):
     reflow_teacher_mix: float = 0.35
     use_one_step_reflow_eval: bool = True
     reflow_bypass_mpc: bool = True
+    goal_conditioned_policy: bool = False
+    subgoal_routed_reflow: bool = True
 
     # Optimizer preset
     optimizer_lr: float = 3.0e-4
