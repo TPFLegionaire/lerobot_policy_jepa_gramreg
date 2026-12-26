@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lerobot_policy_jepa_gramreg"
-version = "0.8.0"
-description = "Third-party Hugging Face LeRobot v0.8+ policy plugin for Gramian JEPA world-model control with Voronoi-subgoal-routed 1-step PRAG-Reflow, DINOv2 spatial-spotlight multi-camera belief permanence, affine-invariant local contrast, and surprise-gated Voronoi edge surgery."
+version = "0.9.0"
+description = "Third-party Hugging Face LeRobot v0.7+ policy plugin (v0.9.0) for Gramian JEPA world-model control with cross-attention token action chunking, second-order spatial orientation moments, closed-loop mechanism-progress consensus Reflow, and live-passthrough stereo belief."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -25,7 +25,7 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.4.0",
-    "jepa-gramreg>=1.8.0",
+    "jepa-gramreg>=1.9.0",
     "lerobot>=0.7.0",
 ]
 

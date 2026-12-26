@@ -13,7 +13,7 @@ from lerobot_policy_jepa_gramreg.processor_jepa_gramreg import (
     make_jepa_gramreg_pre_post_processors,
 )
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "JEPAGramRegConfig",

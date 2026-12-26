@@ -9,8 +9,8 @@ from lerobot.configs import NormalizationMode, PreTrainedConfig
 from lerobot.optim import AdamWConfig
 
 VALID_GRAMREG_MODES = ("auto", "multitask_sim2wild", "contact_transitive", "kalman_minimal", "balanced")
-VALID_VISION_BACKBONES = ("spotlight_conv", "dinov2_vits14")
-VALID_CHUNK_HEAD_TYPES = ("flow_matching", "deterministic")
+VALID_VISION_BACKBONES = ("spotlight_conv", "spotlight_resnet", "dinov2_vits14")
+VALID_CHUNK_HEAD_TYPES = ("flow_matching", "deterministic", "cross_attention")
 
 
 @PreTrainedConfig.register_subclass("jepa_gramreg")
@@ -50,6 +50,7 @@ class JEPAGramRegConfig(PreTrainedConfig):
     spatial_channels: int = 12
     attended_value_dim: int = 8
     spotlight_temperature: float = 0.08
+    include_second_moments: bool = False
     local_contrast_norm: bool = True
     affine_contrast_norm: bool = False
     per_camera_dinov2_adapters: bool = False
@@ -73,12 +74,15 @@ class JEPAGramRegConfig(PreTrainedConfig):
     gramreg_warmup_steps: int = 0
     subspace_lock_steps: int = 0
 
-    # Action-chunk generator ("flow_matching" conditioned on U_world, or "deterministic" L1)
+    # Action-chunk generator ("flow_matching", "deterministic", or "cross_attention" conditioned on U_world)
     chunk_head_type: str = "flow_matching"
     flow_num_steps: int = 10
     flow_num_branches: int = 4
     flow_max_branches: int = 16
     flow_inference_noise_scale: float = 0.45
+    cross_attn_heads: int = 4
+    cross_attn_layers: int = 2
+    temporal_ensemble_coeff: float | None = None
 
     # Multi-task shared-actuator co-training & task-intent routing (v0.5.0, Theorem 17)
     # When num_tasks == 1 (default), zero task-embedding parameters are added for 0.00e+00 v0.1..v0.4 parity.
@@ -98,6 +102,9 @@ class JEPAGramRegConfig(PreTrainedConfig):
     belief_init_camera_precision: float = 2.5
     belief_velocity_ema_beta: float = 0.35
     belief_camera_dropout_prob: float = 0.25
+    belief_live_passthrough_gate: float = 0.0
+    chunk_encoder_grad_scale: float = 0.0
+    selective_bilinear_nullspace_quench: bool = False
 
     # Multi-term training weights
     action_chunk_coeff: float = 1.0
@@ -179,6 +186,20 @@ class JEPAGramRegConfig(PreTrainedConfig):
             raise ValueError(
                 f"belief_camera_dropout_prob must lie in [0.0, 1.0), got {self.belief_camera_dropout_prob!r}."
             )
+        if not (math.isfinite(self.belief_live_passthrough_gate) and 0.0 <= self.belief_live_passthrough_gate <= 1.0):
+            raise ValueError(
+                f"belief_live_passthrough_gate must lie in [0.0, 1.0], got {self.belief_live_passthrough_gate!r}."
+            )
+        if int(self.cross_attn_heads) < 1:
+            raise ValueError(f"cross_attn_heads must be >= 1, got {self.cross_attn_heads!r}.")
+        if int(self.cross_attn_layers) < 1:
+            raise ValueError(f"cross_attn_layers must be >= 1, got {self.cross_attn_layers!r}.")
+        if self.temporal_ensemble_coeff is not None and not (
+            math.isfinite(self.temporal_ensemble_coeff) and float(self.temporal_ensemble_coeff) >= 0.0
+        ):
+            raise ValueError(
+                f"temporal_ensemble_coeff must be None or finite >= 0.0, got {self.temporal_ensemble_coeff!r}."
+            )
         if int(self.stereo_complementary_dims) < 0:
             raise ValueError(
                 f"stereo_complementary_dims must be >= 0, got {self.stereo_complementary_dims!r}."
@@ -258,3 +279,105 @@ class JEPAGramRegConfig(PreTrainedConfig):
     @property
     def reward_delta_indices(self) -> None:
         return None
+
+    @staticmethod
+    def apply_legacy_checkpoint_defaults(cfg: JEPAGramRegConfig, raw_cfg: dict[str, object]) -> JEPAGramRegConfig:
+        """Backfill pre-v0.9.0 schema defaults when loading v0.1..v0.8.0 checkpoints (including via make_policy)."""
+        legacy_defaults: tuple[tuple[str, object], ...] = (
+            ("chunk_head_type", "deterministic"),
+            ("gramreg_mode", "contact_transitive"),
+            ("use_belief_filter", False),
+            ("local_contrast_norm", False),
+            ("belief_anisotropic_precision", False),
+            ("stereo_complementary_dims", 0),
+            ("primary_clean_keypoint_filter", False),
+            ("num_tasks", 1),
+            ("task_embedding_dim", 16),
+            ("prag_weight", 0.0),
+            ("enable_online_edge_surgery", False),
+            ("edge_surgery_surprise_threshold", 0.05),
+            ("enable_prag_reflow_distill", False),
+            ("reflow_distill_coeff", 0.55),
+            ("reflow_teacher_steps", 3),
+            ("reflow_teacher_mix", 0.35),
+            ("use_one_step_reflow_eval", True),
+            ("reflow_bypass_mpc", True),
+            ("affine_contrast_norm", False),
+            ("per_camera_dinov2_adapters", False),
+            ("goal_conditioned_policy", False),
+            ("subgoal_routed_reflow", False),
+            ("include_second_moments", False),
+            ("belief_live_passthrough_gate", 0.0),
+            ("chunk_encoder_grad_scale", 0.0),
+            ("selective_bilinear_nullspace_quench", False),
+            ("temporal_ensemble_coeff", None),
+        )
+        for field_name, legacy_val in legacy_defaults:
+            if field_name not in raw_cfg:
+                setattr(cfg, field_name, legacy_val)
+        return cfg
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        pretrained_name_or_path: str | Path,
+        *,
+        force_download: bool = False,
+        resume_download: bool | None = None,
+        proxies: dict[object, object] | None = None,
+        token: str | bool | None = None,
+        cache_dir: str | Path | None = None,
+        local_files_only: bool = False,
+        revision: str | None = None,
+        trust_remote_code: bool = False,
+        **policy_kwargs: object,
+    ) -> JEPAGramRegConfig:
+        import json
+        from pathlib import Path as _Path
+
+        raw_cfg: dict[str, object] | None = None
+        cand_local = _Path(pretrained_name_or_path) / "config.json"
+        if cand_local.is_file():
+            raw_cfg = json.loads(cand_local.read_text(encoding="utf-8"))
+        elif isinstance(pretrained_name_or_path, str) and "/" in pretrained_name_or_path:
+            try:
+                from huggingface_hub import hf_hub_download
+
+                dl = hf_hub_download(
+                    repo_id=pretrained_name_or_path,
+                    filename="config.json",
+                    force_download=force_download,
+                    proxies=proxies,
+                    token=token,
+                    cache_dir=str(cache_dir) if cache_dir is not None else None,
+                    local_files_only=local_files_only,
+                    revision=revision,
+                )
+                raw_cfg = json.loads(_Path(dl).read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                raw_cfg = None
+
+        cli_overrides = list(policy_kwargs.get("cli_overrides", [])) if "cli_overrides" in policy_kwargs else []
+        loaded = super().from_pretrained(
+            pretrained_name_or_path,
+            force_download=force_download,
+            resume_download=resume_download,
+            proxies=proxies,
+            token=token,
+            cache_dir=cache_dir,
+            local_files_only=local_files_only,
+            revision=revision,
+            trust_remote_code=trust_remote_code,
+            **policy_kwargs,
+        )
+        if raw_cfg is not None:
+            overridden_keys = {
+                arg.lstrip("-").split("=", 1)[0].replace("-", "_")
+                for arg in cli_overrides
+                if isinstance(arg, str) and "=" in arg
+            }
+            filtered_raw = dict(raw_cfg)
+            for ok in overridden_keys:
+                filtered_raw.setdefault(ok, getattr(loaded, ok, None))
+            cls.apply_legacy_checkpoint_defaults(loaded, filtered_raw)
+        return loaded
